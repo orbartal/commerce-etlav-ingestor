@@ -762,6 +762,8 @@ MVP supports only one configured Kafka topic.
 The setting applies to the configured consumer.
 The Kafka topic is defined in the application configuration.
 
+**Enable (`true`)**
+
 Preconditions:
 
 - Current state is `STOPPED`.
@@ -853,6 +855,7 @@ Example response:
 
 ```json
 {
+  "requestId": "b5a62c2e-718e-49fa-88b4-faf8e2ab85f3",
   "empty": true
 }
 ```
@@ -905,6 +908,7 @@ Example response:
 
 ```json
 {
+  "requestId": "b5a62c2e-718e-49fa-88b4-faf8e2ab85f3",
   "valid": true
 }
 ```
@@ -1101,7 +1105,6 @@ The implementation must distinguish at least the following error conditions:
 | Consumer already disabled | Disable requested while stopped |
 | Consumer busy | Disable requested during active processing |
 | Invalid operational state | Operation prohibited in current state |
-| Invalid topic | API topic differs from configured topic |
 | Consumer initialization failure | Consumer cannot be started |
 | Invalid validity transition | Certification change violates state rules |
 | Data reset rejected | Reset requested outside `STOPPED` |
@@ -1251,8 +1254,9 @@ Ingestor distinguishes between configuration and settings:
 - Configuration defines static application properties loaded at startup.
 - Settings define mutable operational properties controlled through REST APIs.
 
-Configuration uses Spring Boot properties and environment variables.
-Runtime settings are maintained in memory not be hard-coded in Java.
+Configuration uses Spring Boot properties and environment variables. \
+Runtime settings are maintained in memory. \
+Configuration values must not be hard-coded in Java.
 
 ### 10.1 Kafka Configuration
 
