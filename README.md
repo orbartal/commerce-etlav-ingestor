@@ -1133,7 +1133,6 @@ REST errors use the shared exception architecture described in Section 9.
 Examples of rejected requests include:
 
 - Enabling an already enabled consumer.
-- Disabling a consumer while another disable operation is pending.
 - Enabling consumption while invalid.
 - Resetting data outside `STOPPED`.
 - Modifying validity while consumption is enabled.
@@ -1189,9 +1188,6 @@ The implementation must distinguish at least the following error conditions:
 | MinIO persistence failure | Object write unsuccessful |
 | Kafka offset commit failure | Offset cannot be committed |
 | Consumer already enabled | Enable requested while running |
-| Consumer already disabled | Disable requested while stopped |
-| Consumer disablement pending | Another disable operation is already in progress |
-| Consumer disablement timeout | Consumer did not stop within the configured timeout |
 | Invalid operational state | Operation prohibited in current state |
 | Consumer initialization failure | Consumer cannot be started |
 | Invalid validity transition | Certification change violates state rules |
@@ -1388,7 +1384,6 @@ Configuration includes:
 - Actuator health endpoint exposure.
 - Logging levels.
 - REST error-handling configuration where required.
-- Consumer disablement timeout (default: 30 seconds).
 
 ### 10.4 Consumer Settings
 
