@@ -66,7 +66,7 @@ Ingestor must:
 4. Persist events in MinIO using deterministic object keys.
 5. Preserve the history of unique source events.
 6. Commit Kafka offsets only after successful persistence.
-7. Detect duplicate event UUIDs during the current process lifetime.
+7. Detect duplicate event identifier pairs since the last data reset or application startup.
 8. Expose operational state, counters, and successfully stored event identifiers.
 9. Support explicit consumer control and test-data reset through REST APIs.
 10. Provide clear errors and tracing for failure investigation.
@@ -230,7 +230,7 @@ Ingestor contains the following logical components:
 | Event Storage | Persists event envelopes in MinIO |
 | Operational State | Maintains consumer enablement and validity |
 | Event Registry | Tracks successfully stored event identifiers in memory |
-| Statistics | Maintains process-lifetime event counters |
+| Statistics | Maintains in-memory event counters since the last data reset or application startup |
 | REST Controller | Exposes control, status, and inspection APIs |
 | Error and Tracing | Produces structured errors and diagnostic logs |
 
@@ -404,12 +404,13 @@ Ingestor processes one Kafka event at a time.
 The normal flow is:
 
 1. Receive the Kafka message.
-2. Validate required technical identifiers.
-3. Record the ingestion timestamp.
+2. Record the ingestion timestamp and update consumption statistics.
+3. Validate required technical identifiers.
 4. Construct the storage envelope and object key.
 5. Write the object to MinIO and await confirmation.
-6. Commit the Kafka offset.
-7. Update operational statistics and emit diagnostic logs.
+6. Update storage statistics and the in-memory event registry.
+7. Commit the Kafka offset.
+8. Emit successful processing logs.
 
 The event-processing workflow is synchronous.
 
@@ -523,25 +524,38 @@ Ingestor must not commit the Kafka offset before successful storage confirmation
 
 ### 6.8 Commit Kafka Offset
 
-After MinIO confirms the write, Ingestor commits the corresponding Kafka offset. \
-Manual offset management is required. \
-Automatic Kafka offset commits must be disabled. \
-A commit failure is an ingestion failure, even when the MinIO object was successfully written. \
-The persisted object must remain available for investigation.
+After MinIO confirms the write, Ingestor synchronously commits the next Kafka offset.
+
+Requirements:
+
+- Use manual offset management.
+- Disable automatic offset commits.
+- Wait for commit confirmation before processing the next event.
+- Treat an unsuccessful or uncertain offset commit as a processing failure.
+- Preserve the MinIO object when an offset commit fails.
+
+When consumption starts, Ingestor uses the consumer group's valid committed offset.
+
+If no valid committed offset exists, Kafka applies the configured `earliest` offset reset policy.
+
+Ingestor does not independently reset consumer group offsets during test-data cleanup.
 
 ### 6.9 Update Statistics
 
-After successful storage, Ingestor updates its in-memory event registry and counters. \
-The event registry tracks unique successfully stored `(datasetId, eventId)` pairs. \
-The successful-event registry is updated only after MinIO confirms persistence. \
-A later Kafka offset commit failure does not undo a successful MinIO write.
+Ingestor updates operational statistics at the corresponding processing stages:
 
-Counters distinguish:
+- `consumedEventCount`: Increment when an event is received for processing.
+- `storedEventCount`: Increment after MinIO confirms successful persistence.
+- `uniqueEventCount`: Increment when a new `(datasetId, eventId)` pair is added to the event registry.
+- `failedEventCount`: Increment once when an event-processing attempt fails.
+- `lastConsumedAt`: Update when an event is received for processing.
+- `lastStoredAt`: Update when MinIO confirms successful persistence.
 
-- Received Kafka deliveries.
-- Successful MinIO writes.
-- Unique successfully stored events.
-- Failed processing attempts.
+The event registry is updated only after confirmed MinIO persistence.
+
+A Kafka offset commit failure does not undo successful storage statistics or registry updates.
+
+The event is considered fully processed only after successful storage and Kafka offset commit.
 
 
 
@@ -557,12 +571,14 @@ For MVP:
 - Write the event to the same MinIO object key.
 - Allow the existing object to be overwritten.
 - Commit the Kafka offset after successful storage.
-- Count the delivery and successful write.
-- Do not increment the unique-event count.
+- Increment `consumedEventCount` for every delivery.
+- Increment `storedEventCount` only after confirmed MinIO persistence.
+- Do not increment `uniqueEventCount` for an existing event identifier pair.
+- Increment `failedEventCount` if processing fails.
 
 The original event payload remains unchanged. \
 The ingestion metadata may change when a duplicate overwrites the object. \
-Duplicate detection applies only within the current process lifetime. \
+Duplicate detection applies only to events registered since the last data reset or application startup. \
 Ingestor does not perform a MinIO lookup to detect duplicates.
 
 ### 6.11 Processing Failure
@@ -635,15 +651,28 @@ Consumption begins only after an explicit REST API request.
 | `FAILED` | `STOPPED` | Developer/QA marks validity valid |
 | `STOPPED` | `STOPPED` | Data reset |
 
-The consumer-disable operation must reject requests while an event is actively being processed.  \
-A successful disable operation stops future Kafka consumption.
+The consumer-disable operation must be synchronized with the event-processing workflow.
+
+When a disable request is accepted:
+
+1. Prevent new events from entering processing.
+2. Allow the active event, if any, to complete.
+3. Wait for successful persistence and Kafka offset commit.
+4. Stop Kafka consumption.
+5. Transition to `STOPPED`.
+
+During disablement, the operational state remains `RUNNING` until consumption stops.
+
+If the active event fails, Ingestor follows the normal processing failure workflow and transitions to `FAILED`.
+
+A successful disable operation guarantees that no additional events are processed until consumption is enabled again.
 
 ### 7.5 Invalid Operations
 
 | Current State | Operation | Reason |
 |---|---|---|
 | `RUNNING` | Enable consumer | Already enabled |
-| `RUNNING` | Disable during active processing | Cannot interrupt an in-flight event |
+| `RUNNING` | Disable while another disable operation is pending | Consumer disablement is already in progress |
 | `RUNNING` | Reset data | Consumer must be stopped |
 | `RUNNING` | Set validity invalid through API | Consumer must be disabled first |
 | `FAILED` | Enable consumer | Invalid state cannot consume |
@@ -655,13 +684,21 @@ Rejected operations must not modify the operational state.
 
 ### 7.6 Validity Certificate
 
-Validity is a human-controlled operational certification. \
-It is **not** a deterministic health check. \
-A valid state means that a developer or QA engineer has accepted responsibility for considering Ingestor ready for use. \
-Ingestor may automatically change validity from valid to invalid when processing fails. \
-Ingestor must never automatically restore validity from invalid to valid.
+Validity is an operational property maintained in memory. \
+It is **not** a deterministic health check.
 
-Only an explicit call to:
+Validity follows these rules:
+
+- Successful application initialization sets validity to valid.
+- Processing failures automatically set validity to invalid.
+- Manual certification may change validity while consumption is disabled.
+- Invalid validity must not be automatically restored during the current process lifetime.
+- Validity is not preserved across application restarts.
+
+Application initialization does not certify the correctness of existing Kafka or MinIO data. \
+Tester is responsible for verifying pipeline readiness before enabling consumption.
+
+During the current process lifetime, only an explicit call to:
 
 ```text
 POST /api/v1/state/valid/true
@@ -780,14 +817,30 @@ Result:
 Preconditions:
 
 - Current state is `RUNNING`.
-- No event is actively being processed.
+- No consumer-disable operation is already pending.
 
-Result:
+Processing:
+
+- Prevent new events from entering processing.
+- Wait for the active event, if any, to complete.
+- Do not interrupt active event processing.
+- Do not commit offsets for unprocessed Kafka records.
+
+Successful result:
 
 - Kafka consumption stops.
 - State becomes `STOPPED`.
+- Return HTTP `200 OK` with an empty response body.
 
-The operation must fail rather than interrupt an event during MinIO persistence or Kafka offset commit.
+Failure result:
+
+- If the active event fails, transition to `FAILED` and return HTTP `500 Internal Server Error`.
+- If the disablement timeout expires, return HTTP `500 Internal Server Error`.
+- A timeout must not interrupt the active event or cancel the pending disable operation.
+- Consumption must remain blocked for new events until the pending disable operation completes.
+
+The caller must not assume that consumption has stopped after an unsuccessful disable response.
+The caller should inspect the operational status before performing additional operations.
 
 **Read Settings**
 
@@ -1046,7 +1099,7 @@ REST errors use the shared exception architecture described in Section 9.
 Examples of rejected requests include:
 
 - Enabling an already enabled consumer.
-- Disabling a consumer during event processing.
+- Disabling a consumer while another disable operation is pending.
 - Enabling consumption while invalid.
 - Resetting data outside `STOPPED`.
 - Modifying validity while consumption is enabled.
@@ -1103,7 +1156,8 @@ The implementation must distinguish at least the following error conditions:
 | Kafka offset commit failure | Offset cannot be committed |
 | Consumer already enabled | Enable requested while running |
 | Consumer already disabled | Disable requested while stopped |
-| Consumer busy | Disable requested during active processing |
+| Consumer disablement pending | Another disable operation is already in progress |
+| Consumer disablement timeout | Consumer did not stop within the configured timeout |
 | Invalid operational state | Operation prohibited in current state |
 | Consumer initialization failure | Consumer cannot be started |
 | Invalid validity transition | Certification change violates state rules |
@@ -1176,7 +1230,7 @@ Ingestor:
 - Overwrites the existing MinIO object.
 - Continues processing after successful persistence and offset commit.
 
-Duplicate detection is not guaranteed after process restart.
+Previously registered event identifiers are forgotten after a data reset or process restart.
 
 ### 9.7 Structured Logging
 
@@ -1231,7 +1285,7 @@ The MVP should retain sufficient identifiers for manual investigation without im
 
 ### 9.9 Manual Recovery
 
-After a processing failure, Ingestor remains `FAILED`.
+After a processing failure, Ingestor remains `FAILED` until manual certification or successful application restart.
 
 A developer or QA engineer must:
 
@@ -1240,7 +1294,7 @@ A developer or QA engineer must:
 3. Identify the failure cause.
 4. Repair the underlying issue manually.
 5. Decide whether the previous test can be repeated.
-6. Explicitly restore Ingestor validity through REST API.
+6. Explicitly restore Ingestor validity through REST API if Ingestor is still in `FAILED`.
 7. Prepare the next test through Tester.
 
 The validity API is an acknowledgment of recovery, not the recovery operation itself.
@@ -1268,6 +1322,7 @@ Required configurable properties include:
 | Kafka topic | `stores.commerce.events` |
 | Kafka consumer group | `commerce-etlav-ingestor` |
 | Kafka offset auto-commit | Disabled |
+| Kafka offset reset policy (`auto.offset.reset`) | `earliest` |
 | Kafka consumer concurrency | 1 |
 
 Kafka topic and consumer group must be configured independently. \
@@ -1299,6 +1354,7 @@ Configuration includes:
 - Actuator health endpoint exposure.
 - Logging levels.
 - REST error-handling configuration where required.
+- Consumer disablement timeout (default: 30 seconds).
 
 ### 10.4 Consumer Settings
 
@@ -1428,7 +1484,15 @@ Tester prepares the pipeline using the following sequence:
 10. Enable Ingestor's Kafka consumer.
 11. Trigger Generator scenario publication.
 
-Kafka cleanup must leave the configured topic and consumer group in a state suitable for the next test.
+Kafka cleanup must leave the configured topic and consumer group ready for the next test.
+
+Tester must ensure that:
+
+- Generator publication is disabled during cleanup.
+- Ingestor consumption is disabled during cleanup.
+- The topic contains no events from previous tests.
+- The consumer group offsets are suitable for consuming all newly published events.
+- Ingestor consumption is successfully enabled before scenario publication begins.
 
 The exact Kafka cleanup mechanism belongs to InfraGate's design.
 
@@ -1658,7 +1722,7 @@ When a test fails:
 - No automatic cleanup is performed.
 
 A developer or QA engineer must investigate the failure before another test begins. \
-If Ingestor entered `FAILED`, manual recovery and explicit validity certification are required.
+If Ingestor remains in `FAILED`, manual recovery and explicit validity certification are required.
 
 ### 11.10 InfraGate Contracts
 
@@ -1755,9 +1819,12 @@ A restart clears:
 - Last-event timestamps.
 - Transient error details.
 
-Persisted MinIO objects and Kafka records are not automatically deleted. \
-After successful restart, Ingestor starts in `STOPPED`. \
-A developer/QA engineer must verify the pipeline's external state before enabling consumption again.
+Persisted MinIO objects, Kafka records, and committed Kafka offsets are preserved across Ingestor restarts. \
+After successful initialization, Ingestor starts in `STOPPED` with validity set to valid. \
+Restarting Ingestor is not an automatic recovery mechanism. \
+A restart during a test invalidates that test execution. \
+A developer/QA engineer must investigate any previous failure before another test begins. \
+Tester must perform the complete test preparation lifecycle before starting a new test.
 
 ### 12.6 Implementation Testing
 
@@ -1772,6 +1839,10 @@ Implementation should include tests for:
 - Event counter correctness.
 - Valid and invalid state transitions.
 - Consumer enablement and disablement.
+- Graceful consumer disablement during active event processing.
+- Prevention of new event processing during disablement.
+- Consumer disablement timeout and failure handling.
+- Rejection of concurrent disable requests.
 - Data reset preconditions.
 - Manual validity certification.
 - REST error responses.
