@@ -841,33 +841,29 @@ Result:
 
 **Disable (`false`)**
 
-Preconditions:
-
-- Current state is `RUNNING`.
-- No consumer-disable operation is already pending.
+The disable operation is allowed in every operational state.
 
 Processing:
 
+- Set the consumer enablement setting to false.
 - Prevent new events from entering processing.
-- Wait for the active event, if any, to complete.
-- Do not interrupt active event processing.
+- Do not interrupt the current event.
+- Do not wait for the current event to complete.
 - Do not commit offsets for unprocessed Kafka records.
 
 Successful result:
 
-- Kafka consumption stops.
-- State becomes `STOPPED`.
+- The consumer enablement setting is false.
 - Return HTTP `200 OK` with an empty response body.
 
-Failure result:
+Repeated disable requests return the same successful response.
 
-- If the active event fails, transition to `FAILED` and return HTTP `500 Internal Server Error`.
-- If the disablement timeout expires, return HTTP `500 Internal Server Error`.
-- A timeout must not interrupt the active event or cancel the pending disable operation.
-- Consumption must remain blocked for new events until the pending disable operation completes.
+A processing failure occurring after disablement is handled independently of the REST request.
 
-The caller must not assume that consumption has stopped after an unsuccessful disable response.
-The caller should inspect the operational state before performing additional operations.
+The caller must not assume that the current event has completed after a successful disable response.
+
+The caller should query the operational state to determine whether event processing has completed.
+
 
 **Read Settings**
 
