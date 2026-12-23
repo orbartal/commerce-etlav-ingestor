@@ -707,24 +707,24 @@ Both APIs should be used by Tester.
 
 ## 8. Ingestor API
 
-Ingestor exposes exactly nine REST endpoints in MVP:
+Ingestor exposes nine REST endpoints in MVP:
 
-- Three POST endpoints for modifying operational properties.
-- Three corresponding GET endpoints for reading those properties.
-- Three additional GET endpoints for status, events, and application health.
+- Three POST endpoints for modifying operational state.
+- Five GET endpoints for reading settings, state, statistics, and event identifiers.
+- One GET endpoint for application health.
 
 ### 8.1 Endpoint Summary
 
 | Method | Endpoint | Responsibility |
 |---|---|---|
-| POST | `/api/v1/kafka/consumer/topic/{topicName}/enable/{isEnable}` | Enable or disable Kafka consumption |
-| GET | `/api/v1/kafka/consumer/topic/{topicName}/enable` | Read consumer enablement |
+| POST | `/api/v1/settings/consumer/enable` | Enable or disable Kafka consumption |
+| GET | `/api/v1/settings` | Read runtime settings |
 | POST | `/api/v1/data/reset` | Clear in-memory test data |
 | GET | `/api/v1/data/empty` | Check whether event data is empty |
 | POST | `/api/v1/state/valid/{isValid}` | Modify validity certification |
 | GET | `/api/v1/state/valid` | Read validity certification |
 | GET | `/api/v1/status` | Read operational state and statistics |
-| GET | `/api/v1/events` | List successfully stored event identifiers |
+| GET | `/api/v1/events` | List paginated successfully stored event identifiers |
 | GET | `/actuator/health` | Read Spring Boot application health |
 
 ### Successful POST Responses
