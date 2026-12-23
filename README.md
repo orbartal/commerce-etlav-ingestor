@@ -231,7 +231,7 @@ Ingestor contains the following logical components:
 | Operational State | Maintains consumer enablement and validity |
 | Event Registry | Tracks successfully stored event identifiers in memory |
 | Statistics | Maintains in-memory event counters since the last data reset or application startup |
-| REST Controller | Exposes control, status, and inspection APIs |
+| REST Controller | Exposes settings, state, control, and inspection APIs |
 | Error and Tracing | Produces structured errors and diagnostic logs |
 
 These are logical responsibilities, not a requirement to create a separate Java class for every row.
@@ -684,7 +684,8 @@ Rejected operations must not modify the operational state.
 
 ### 7.6 Validity Certificate
 
-Validity is an operational property maintained in memory. \
+Validity is a runtime setting maintained in memory. \
+It can be modified through manual certification or automatically invalidated by a processing failure. \
 It is **not** a deterministic health check.
 
 Validity follows these rules:
@@ -699,6 +700,20 @@ Application initialization does not certify the correctness of existing Kafka or
 Tester is responsible for verifying pipeline readiness before enabling consumption.
 
 During the current process lifetime, only an explicit call to:
+
+```text
+POST /api/v1/settings/validity
+```
+
+with the following request body:
+
+```json
+{
+  "valid": true
+}
+```
+
+may restore validity.
 
 ```text
 POST /api/v1/state/valid/true
@@ -717,7 +732,7 @@ This call:
 
 The developer/QA engineer must investigate and resolve the issue before making this call.
 
-### 7.7 Application Health vs Operational Status
+### 7.7 Application Health vs Operational State
 
 Ingestor exposes two different health-related APIs.
 
@@ -729,10 +744,10 @@ GET /actuator/health
 
 Answers whether the Spring Boot application is running and healthy.
 
-**Operational status**
+**Operational state**
 
 ```text
-GET /api/v1/status
+GET /api/v1/state
 ```
 
 Answers whether Ingestor is operationally valid, whether its consumer is enabled, and what events it has processed. \
@@ -746,7 +761,8 @@ Both APIs should be used by Tester.
 
 Ingestor exposes nine REST endpoints in MVP:
 
-- Three POST endpoints for modifying operational state.
+- Two POST endpoints for modifying runtime settings.
+- One POST endpoint for resetting in-memory test data.
 - Five GET endpoints for reading settings, state, statistics, and event identifiers.
 - One GET endpoint for application health.
 
@@ -758,9 +774,9 @@ Ingestor exposes nine REST endpoints in MVP:
 | GET | `/api/v1/settings` | Read runtime settings |
 | POST | `/api/v1/data/reset` | Clear in-memory test data |
 | GET | `/api/v1/data/empty` | Check whether event data is empty |
-| POST | `/api/v1/state/valid/{isValid}` | Modify validity certification |
+| POST | `/api/v1/settings/validity` | Modify validity certification |
 | GET | `/api/v1/state/valid` | Read validity certification |
-| GET | `/api/v1/status` | Read operational state and statistics |
+| GET | `/api/v1/state` | Read operational state and statistics |
 | GET | `/api/v1/events` | List paginated successfully stored event identifiers |
 | GET | `/actuator/health` | Read Spring Boot application health |
 
@@ -772,8 +788,9 @@ All successful POST operations return:
 - An empty response body.
 - An `X-Request-Id` response header containing the request UUID.
 
-POST operations modify operational state but do not return updated state objects.
-Clients use the corresponding GET APIs to retrieve the current state.
+POST operations modify runtime settings or reset test data. \
+POST operations do not return updated settings or state objects. \
+Clients use the corresponding GET APIs to retrieve runtime settings or operational state.
 
 ### 8.2 Consumer Enablement
 
@@ -787,7 +804,11 @@ Request body:
 
 ```json
 {
-  "enable": true
+  "requestId": "b5a62c2e-718e-49fa-88b4-faf8e2ab85f3",
+  "consumer": {
+    "enable": false
+  },
+  "valid": true
 }
 ```
 
@@ -840,7 +861,7 @@ Failure result:
 - Consumption must remain blocked for new events until the pending disable operation completes.
 
 The caller must not assume that consumption has stopped after an unsuccessful disable response.
-The caller should inspect the operational status before performing additional operations.
+The caller should inspect the operational state before performing additional operations.
 
 **Read Settings**
 
@@ -861,8 +882,12 @@ Example response:
 
 Returns the current runtime settings of Ingestor.
 
-The MVP supports one consumer with one configurable setting.
-Future versions may expose additional consumer settings.
+MVP supports two runtime settings:
+
+- Consumer enablement.
+- Validity certification.
+
+Future versions may expose additional settings, including settings specific to individual Kafka consumers.
 
 ### 8.3 Data Reset
 
@@ -921,14 +946,20 @@ It does not indicate whether Kafka or MinIO contains data.
 **Modify**
 
 ```text
-POST /api/v1/state/valid/{isValid}
+POST /api/v1/settings/validity
 ```
 
-Parameters:
+Request body:
 
-| Parameter | Type | Meaning |
-|---|---|---|
-| `isValid` | Boolean | Requested validity certification |
+```json
+{
+  "valid": true
+}
+```
+
+| Field | Type | Required | Description |
+|---|---|---|---|
+| `valid` | Boolean | Yes | Requested validity certification |
 
 Precondition:
 
@@ -966,10 +997,10 @@ Example response:
 }
 ```
 
-### 8.5 Operational Status
+### 8.5 Operational State
 
 ```text
-GET /api/v1/status
+GET /api/v1/state
 ```
 
 Example response:
@@ -977,7 +1008,7 @@ Example response:
 ```json
 {
   "requestId": "b5a62c2e-718e-49fa-88b4-faf8e2ab85f3",
-  "status": "RUNNING",
+  "state": "RUNNING",
   "consumerEnabled": true,
   "valid": true,
   "consumerGroup": "commerce-etlav-ingestor",
@@ -993,12 +1024,12 @@ Example response:
 }
 ```
 
-### Status Fields
+### State Fields
 
 | Field | Description |
 |---|---|
 | `requestId` | Unique REST request UUID |
-| `status` | Derived state: `STOPPED`, `RUNNING`, or `FAILED` |
+| `state` | Derived operational state: `STOPPED`, `RUNNING`, or `FAILED` |
 | `consumerEnabled` | Whether Kafka consumption is enabled |
 | `valid` | Current validity certification |
 | `consumerGroup` | Configured Kafka consumer group |
@@ -1090,7 +1121,7 @@ Uses Spring Boot Actuator.
 
 Its responsibility is application health, not operational validity certification.
 
-Tester should check this endpoint separately from `/api/v1/status`.
+Tester should check this endpoint separately from `/api/v1/state`.
 
 ### 8.8 REST Error Responses
 
@@ -1213,7 +1244,7 @@ When event processing fails:
 4. Emit an ERROR log.
 5. Disable Kafka consumption.
 6. Mark validity invalid.
-7. Expose `FAILED` through the operational status API.
+7. Expose `FAILED` through the operational state API.
 
 A processing failure must not automatically restore Ingestor to a valid state. \
 If MinIO persistence succeeds but Kafka offset commit fails, the MinIO object remains stored. \
@@ -1289,7 +1320,7 @@ After a processing failure, Ingestor remains `FAILED` until manual certification
 
 A developer or QA engineer must:
 
-1. Inspect Ingestor logs and status.
+1. Inspect Ingestor logs and operational state.
 2. Inspect relevant Kafka and MinIO state.
 3. Identify the failure cause.
 4. Repair the underlying issue manually.
@@ -1473,7 +1504,7 @@ Ingestor does not independently validate scenario boundaries.
 Tester prepares the pipeline using the following sequence:
 
 1. Check Ingestor application health.
-2. Inspect Ingestor operational status.
+2. Inspect Ingestor operational state.
 3. Disable Ingestor's Kafka consumer if it is running.
 4. If Ingestor is `FAILED`, require developer/QA investigation and manual recovery.
 5. Restore validity through the Ingestor API only after recovery is approved.
@@ -1514,7 +1545,7 @@ sequenceDiagram
     T->>I: GET /actuator/health
     I-->>T: Application health
 
-    T->>I: GET /api/v1/status
+      T->>I: GET /api/v1/state
     I-->>T: Operational state
 
     opt Ingestor is RUNNING
@@ -1524,7 +1555,7 @@ sequenceDiagram
 
     opt Ingestor is FAILED
         Note over T,I: Developer/QA investigates and repairs the failure
-        T->>I: POST /api/v1/state/valid/true
+         T->>I: POST /api/v1/settings/validity (valid=true)
         I-->>T: HTTP 200 OK
     end
 
@@ -1567,7 +1598,7 @@ sequenceDiagram
     P-->>T: Generator counts
 
     loop Awaitility until expected unique count or timeout
-        T->>I: GET /api/v1/status
+        T->>I: GET /api/v1/state
         I-->>T: Counts and operational state
     end
 
@@ -1634,7 +1665,7 @@ Nevertheless, publication completion remains a separate validation stage to supp
 
 **Stage 3 — Ingestor Completion**
 
-Use Ingestor's status API to wait until the expected number of unique events has been successfully stored.
+Use Ingestor's state API to wait until the expected number of unique events has been successfully stored.
 
 The primary comparison uses:
 
