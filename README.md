@@ -350,7 +350,7 @@ MVP is not intended to provide production-grade throughput, resilience, or multi
 | Original event payload | Preserved unchanged | Preserved unchanged |
 | Ingestion metadata | Basic timestamps | Extended metadata |
 | Duplicate detection | In-memory event identifiers | Persistent, scalable deduplication |
-| Event identifier API | Complete in-memory collection | Pagination and persistent lookup |
+| Event identifier API | Paginated in-memory collection | Persistent event lookup |
 | Operational state | Three states | Richer lifecycle model |
 | Consumer control | Explicit REST API | Automated orchestration where appropriate |
 | Offset management | Manual sequential commits | Scalable offset and recovery management |
@@ -707,44 +707,60 @@ Both APIs should be used by Tester.
 
 ## 8. Ingestor API
 
-Ingestor exposes exactly nine REST endpoints in MVP:
+Ingestor exposes nine REST endpoints in MVP:
 
-- Three POST endpoints for modifying operational properties.
-- Three corresponding GET endpoints for reading those properties.
-- Three additional GET endpoints for status, events, and application health.
+- Three POST endpoints for modifying operational state.
+- Five GET endpoints for reading settings, state, statistics, and event identifiers.
+- One GET endpoint for application health.
 
 ### 8.1 Endpoint Summary
 
 | Method | Endpoint | Responsibility |
 |---|---|---|
-| POST | `/api/v1/kafka/consumer/topic/{topicName}/enable/{isEnable}` | Enable or disable Kafka consumption |
-| GET | `/api/v1/kafka/consumer/topic/{topicName}/enable` | Read consumer enablement |
+| POST | `/api/v1/settings/consumer/enable` | Enable or disable Kafka consumption |
+| GET | `/api/v1/settings` | Read runtime settings |
 | POST | `/api/v1/data/reset` | Clear in-memory test data |
 | GET | `/api/v1/data/empty` | Check whether event data is empty |
 | POST | `/api/v1/state/valid/{isValid}` | Modify validity certification |
 | GET | `/api/v1/state/valid` | Read validity certification |
 | GET | `/api/v1/status` | Read operational state and statistics |
-| GET | `/api/v1/events` | List successfully stored event identifiers |
+| GET | `/api/v1/events` | List paginated successfully stored event identifiers |
 | GET | `/actuator/health` | Read Spring Boot application health |
+
+### Successful POST Responses
+
+All successful POST operations return:
+
+- HTTP `200 OK`.
+- An empty response body.
+- An `X-Request-Id` response header containing the request UUID.
+
+POST operations modify operational state but do not return updated state objects.
+Clients use the corresponding GET APIs to retrieve the current state.
 
 ### 8.2 Consumer Enablement
 
 **Modify**
 
 ```text
-POST /api/v1/kafka/consumer/topic/{topicName}/enable/{isEnable}
+POST /api/v1/settings/consumer/enable
 ```
 
-Parameters:
+Request body:
 
-| Parameter | Type | Meaning |
-|---|---|---|
-| `topicName` | String | Configured Kafka topic |
-| `isEnable` | Boolean | Requested consumer enablement |
+```json
+{
+  "enable": true
+}
+```
 
-The topic name must match Ingestor's configured topic.
+| Field | Type | Required | Description |
+|---|---|---|---|
+| `enable` | Boolean | Yes | Enable or disable Kafka consumption |
 
-MVP supports only one configured topic.
+MVP supports only one configured Kafka topic.
+The setting applies to the configured consumer.
+The Kafka topic is defined in the application configuration.
 
 **Enable (`true`)**
 
@@ -773,20 +789,27 @@ Result:
 
 The operation must fail rather than interrupt an event during MinIO persistence or Kafka offset commit.
 
-**Read**
+**Read Settings**
 
 ```text
-GET /api/v1/kafka/consumer/topic/{topicName}/enable
+GET /api/v1/settings
 ```
 
 Example response:
 
 ```json
 {
-  "topicName": "stores.commerce.events",
-  "enabled": false
+  "requestId": "b5a62c2e-718e-49fa-88b4-faf8e2ab85f3",
+  "consumer": {
+    "enable": false
+  }
 }
 ```
+
+Returns the current runtime settings of Ingestor.
+
+The MVP supports one consumer with one configurable setting.
+Future versions may expose additional consumer settings.
 
 ### 8.3 Data Reset
 
@@ -832,6 +855,7 @@ Example response:
 
 ```json
 {
+  "requestId": "b5a62c2e-718e-49fa-88b4-faf8e2ab85f3",
   "empty": true
 }
 ```
@@ -884,6 +908,7 @@ Example response:
 
 ```json
 {
+  "requestId": "b5a62c2e-718e-49fa-88b4-faf8e2ab85f3",
   "valid": true
 }
 ```
@@ -898,6 +923,7 @@ Example response:
 
 ```json
 {
+  "requestId": "b5a62c2e-718e-49fa-88b4-faf8e2ab85f3",
   "status": "RUNNING",
   "consumerEnabled": true,
   "valid": true,
@@ -918,6 +944,7 @@ Example response:
 
 | Field | Description |
 |---|---|
+| `requestId` | Unique REST request UUID |
 | `status` | Derived state: `STOPPED`, `RUNNING`, or `FAILED` |
 | `consumerEnabled` | Whether Kafka consumption is enabled |
 | `valid` | Current validity certification |
@@ -939,16 +966,35 @@ The event counters and timestamps are reset through the data-reset API.
 ### 8.6 Successfully Stored Events
 
 ```text
-GET /api/v1/events
+GET /api/v1/events?index=0&size=10
 ```
 
-Returns the unique event identifiers successfully stored by the current Ingestor process since the last reset.
+Returns a page of unique event identifiers successfully stored since the last data reset or application startup.
 
-Example response:
+#### Request Parameters
+
+| Parameter | Type | Default | Description |
+|---|---|---|---|
+| `index` | Integer | 0 | Zero-based page index |
+| `size` | Integer | 10 | Maximum number of items per page |
+
+Pagination rules:
+
+- `index` must be greater than or equal to 0.
+- `size` must be between 1 and 1000.
+- Invalid parameters return HTTP `400 Bad Request`.
+- A page beyond the available results returns an empty collection.
+
+#### Response
 
 ```json
 {
-  "eventIds": [
+  "requestId": "b5a62c2e-718e-49fa-88b4-faf8e2ab85f3",
+  "index": 0,
+  "size": 10,
+  "totalCount": 2,
+  "responseCount": 2,
+  "items": [
     {
       "eventId": "a7f00000-0000-4000-8000-000000000001",
       "datasetId": "550e8400-e29b-41d4-a716-446655440000"
@@ -957,27 +1003,29 @@ Example response:
       "eventId": "b8200000-0000-4000-8000-000000000002",
       "datasetId": "550e8400-e29b-41d4-a716-446655440000"
     }
-  ],
-  "count": 2
+  ]
 }
 ```
 
-Each item contains:
+| Field | Description |
+|---|---|
+| `requestId` | Unique REST request UUID |
+| `index` | Requested page index |
+| `size` | Requested maximum page size |
+| `totalCount` | Total unique event identifiers in the registry |
+| `responseCount` | Number of items returned in the current response |
+| `items` | Unique successfully stored event identifiers |
 
-- `eventId`
-- `datasetId`
+Events are ordered by their first successful storage.
+Duplicate deliveries do not create additional entries or change their ordering.
 
-The response must not contain complete original event payloads. \
-The `count` equals the number of returned unique identifiers.
+Tester should retrieve all pages while the consumer is stopped.
 
-For MVP:
+MVP limitations:
 
-- No pagination.
 - No persistent event registry.
 - No historical lookup after process restart.
 - No event payload retrieval.
-
-Future versions may add pagination and persistent event lookup.
 
 ### 8.7 Application Health
 
@@ -1002,7 +1050,6 @@ Examples of rejected requests include:
 - Enabling consumption while invalid.
 - Resetting data outside `STOPPED`.
 - Modifying validity while consumption is enabled.
-- Using a Kafka topic different from the configured topic.
 - Starting consumption before initialization completes.
 
 Each distinct failure condition must have a distinct exception type.
@@ -1047,6 +1094,8 @@ The implementation must distinguish at least the following error conditions:
 
 | Category | Example |
 |---|---|
+| Invalid request body | Missing or malformed required request field |
+| Invalid pagination | Invalid page index or page size |
 | Invalid event identifier | Missing or malformed `eventId` |
 | Invalid dataset identifier | Missing or malformed `datasetId` |
 | Kafka key mismatch | Message key differs from event dataset |
@@ -1056,7 +1105,6 @@ The implementation must distinguish at least the following error conditions:
 | Consumer already disabled | Disable requested while stopped |
 | Consumer busy | Disable requested during active processing |
 | Invalid operational state | Operation prohibited in current state |
-| Invalid topic | API topic differs from configured topic |
 | Consumer initialization failure | Consumer cannot be started |
 | Invalid validity transition | Certification change violates state rules |
 | Data reset rejected | Reset requested outside `STOPPED` |
@@ -1083,13 +1131,23 @@ Example:
 }
 ```
 
-The request ID identifies the REST request. \
-The exception instance identifies the individual error occurrence. \
-Both must be available in logs. \
-Internal stack traces must not be exposed to REST callers. \
-Invalid lifecycle operations should normally return HTTP `409 Conflict`. \
-Malformed request parameters should return an appropriate client-error status. \
-Infrastructure and unexpected processing failures should use appropriate server-error statuses.
+Every application REST request receives a unique UUID named `requestId`.
+
+- The request UUID is returned in the `X-Request-Id` response header.
+- JSON responses include the same UUID in their `requestId` field.
+- Empty responses contain only the response header.
+- Error responses include both the request UUID and exception-instance UUID.
+- Both identifiers must be available in logs.
+- Internal stack traces must not be exposed to REST callers.
+
+Spring Boot Actuator endpoints retain their standard response format.
+
+| HTTP Status | Meaning |
+|---|---|
+| `200 OK` | Successful operation |
+| `400 Bad Request` | Invalid request body or parameters |
+| `409 Conflict` | Operation conflicts with the current operational state |
+| `500 Internal Server Error` | Unexpected application or infrastructure failure |
 
 ### 9.5 Processing Failures
 
@@ -1191,8 +1249,14 @@ The validity API is an acknowledgment of recovery, not the recovery operation it
 
 ## 10. Ingestor Configuration
 
-Ingestor uses Spring Boot configuration properties and environment variables. \
-Runtime configuration must not be hard-coded in Java.
+Ingestor distinguishes between configuration and settings:
+
+- Configuration defines static application properties loaded at startup.
+- Settings define mutable operational properties controlled through REST APIs.
+
+Configuration uses Spring Boot properties and environment variables. \
+Runtime settings are maintained in memory. \
+Configuration values must not be hard-coded in Java.
 
 ### 10.1 Kafka Configuration
 
@@ -1236,7 +1300,7 @@ Configuration includes:
 - Logging levels.
 - REST error-handling configuration where required.
 
-### 10.4 Consumer Configuration
+### 10.4 Consumer Settings
 
 Ingestor must start with Kafka consumption disabled. \
 The consumer must not automatically begin processing when the Spring Boot application starts. \
@@ -1390,18 +1454,18 @@ sequenceDiagram
     I-->>T: Operational state
 
     opt Ingestor is RUNNING
-        T->>I: POST /api/v1/kafka/consumer/topic/{topicName}/enable/false
-        I-->>T: STOPPED
+        T->>I: POST /api/v1/settings/consumer/enable (enable=false)
+        I-->>T: HTTP 200 OK
     end
 
     opt Ingestor is FAILED
         Note over T,I: Developer/QA investigates and repairs the failure
         T->>I: POST /api/v1/state/valid/true
-        I-->>T: STOPPED
+        I-->>T: HTTP 200 OK
     end
 
     T->>I: POST /api/v1/data/reset
-    I-->>T: In-memory data cleared
+    I-->>T: HTTP 200 OK
 
     T->>G: POST /api/v1/kafka/topic/{topicName}
     G->>K: Clear topic data
@@ -1418,8 +1482,8 @@ sequenceDiagram
     G->>M: Inspect MinIO
     G-->>T: Clean state confirmed
 
-    T->>I: POST /api/v1/kafka/consumer/topic/{topicName}/enable/true
-    I-->>T: RUNNING
+    T->>I: POST /api/v1/settings/consumer/enable (enable=true)
+    I-->>T: HTTP 200 OK
 
     Note over T,P: Test Execution
 
@@ -1474,8 +1538,8 @@ sequenceDiagram
     Note over T: Compare original Generator and MinIO event content
 
     alt Test succeeds
-        T->>I: POST /api/v1/kafka/consumer/topic/{topicName}/enable/false
-        I-->>T: STOPPED
+        T->>I: POST /api/v1/settings/consumer/enable (enable=false)
+        I-->>T: HTTP 200 OK
         Note over T: Report success and preserve test data
     else Test fails
         Note over T: Report failure and preserve diagnostic evidence
@@ -1729,7 +1793,6 @@ Possible future capabilities include:
 - Higher-throughput event ingestion.
 - Persistent event identifier tracking.
 - Persistent operational state and counters.
-- Pagination for event inspection APIs.
 - Multiple concurrent datasets and tests.
 - Test UUID-aware operational state.
 - Dataset-specific reset and inspection.
