@@ -919,6 +919,7 @@ Example response:
 
 ```json
 {
+  "requestId": "b5a62c2e-718e-49fa-88b4-faf8e2ab85f3",
   "status": "RUNNING",
   "consumerEnabled": true,
   "valid": true,
@@ -939,6 +940,7 @@ Example response:
 
 | Field | Description |
 |---|---|
+| `requestId` | Unique REST request UUID |
 | `status` | Derived state: `STOPPED`, `RUNNING`, or `FAILED` |
 | `consumerEnabled` | Whether Kafka consumption is enabled |
 | `valid` | Current validity certification |
@@ -1088,6 +1090,8 @@ The implementation must distinguish at least the following error conditions:
 
 | Category | Example |
 |---|---|
+| Invalid request body | Missing or malformed required request field |
+| Invalid pagination | Invalid page index or page size |
 | Invalid event identifier | Missing or malformed `eventId` |
 | Invalid dataset identifier | Missing or malformed `datasetId` |
 | Kafka key mismatch | Message key differs from event dataset |
@@ -1124,13 +1128,23 @@ Example:
 }
 ```
 
-The request ID identifies the REST request. \
-The exception instance identifies the individual error occurrence. \
-Both must be available in logs. \
-Internal stack traces must not be exposed to REST callers. \
-Invalid lifecycle operations should normally return HTTP `409 Conflict`. \
-Malformed request parameters should return an appropriate client-error status. \
-Infrastructure and unexpected processing failures should use appropriate server-error statuses.
+Every application REST request receives a unique UUID named `requestId`.
+
+- The request UUID is returned in the `X-Request-Id` response header.
+- JSON responses include the same UUID in their `requestId` field.
+- Empty responses contain only the response header.
+- Error responses include both the request UUID and exception-instance UUID.
+- Both identifiers must be available in logs.
+- Internal stack traces must not be exposed to REST callers.
+
+Spring Boot Actuator endpoints retain their standard response format.
+
+| HTTP Status | Meaning |
+|---|---|
+| `200 OK` | Successful operation |
+| `400 Bad Request` | Invalid request body or parameters |
+| `409 Conflict` | Operation conflicts with the current operational state |
+| `500 Internal Server Error` | Unexpected application or infrastructure failure |
 
 ### 9.5 Processing Failures
 
