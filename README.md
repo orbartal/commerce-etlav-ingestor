@@ -1454,18 +1454,18 @@ sequenceDiagram
     I-->>T: Operational state
 
     opt Ingestor is RUNNING
-        T->>I: POST /api/v1/kafka/consumer/topic/{topicName}/enable/false
-        I-->>T: STOPPED
+        T->>I: POST /api/v1/settings/consumer/enable (enable=false)
+        I-->>T: HTTP 200 OK
     end
 
     opt Ingestor is FAILED
         Note over T,I: Developer/QA investigates and repairs the failure
         T->>I: POST /api/v1/state/valid/true
-        I-->>T: STOPPED
+        I-->>T: HTTP 200 OK
     end
 
     T->>I: POST /api/v1/data/reset
-    I-->>T: In-memory data cleared
+    I-->>T: HTTP 200 OK
 
     T->>G: POST /api/v1/kafka/topic/{topicName}
     G->>K: Clear topic data
@@ -1482,8 +1482,8 @@ sequenceDiagram
     G->>M: Inspect MinIO
     G-->>T: Clean state confirmed
 
-    T->>I: POST /api/v1/kafka/consumer/topic/{topicName}/enable/true
-    I-->>T: RUNNING
+    T->>I: POST /api/v1/settings/consumer/enable (enable=true)
+    I-->>T: HTTP 200 OK
 
     Note over T,P: Test Execution
 
@@ -1538,8 +1538,8 @@ sequenceDiagram
     Note over T: Compare original Generator and MinIO event content
 
     alt Test succeeds
-        T->>I: POST /api/v1/kafka/consumer/topic/{topicName}/enable/false
-        I-->>T: STOPPED
+        T->>I: POST /api/v1/settings/consumer/enable (enable=false)
+        I-->>T: HTTP 200 OK
         Note over T: Report success and preserve test data
     else Test fails
         Note over T: Report failure and preserve diagnostic evidence
