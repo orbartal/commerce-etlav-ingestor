@@ -732,21 +732,24 @@ Ingestor exposes exactly nine REST endpoints in MVP:
 **Modify**
 
 ```text
-POST /api/v1/kafka/consumer/topic/{topicName}/enable/{isEnable}
+POST /api/v1/settings/consumer/enable
 ```
 
-Parameters:
+Request body:
 
-| Parameter | Type | Meaning |
-|---|---|---|
-| `topicName` | String | Configured Kafka topic |
-| `isEnable` | Boolean | Requested consumer enablement |
+```json
+{
+  "enable": true
+}
+```
 
-The topic name must match Ingestor's configured topic.
+| Field | Type | Required | Description |
+|---|---|---|---|
+| `enable` | Boolean | Yes | Enable or disable Kafka consumption |
 
-MVP supports only one configured topic.
-
-**Enable (`true`)**
+MVP supports only one configured Kafka topic.
+The setting applies to the configured consumer.
+The Kafka topic is defined in the application configuration.
 
 Preconditions:
 
@@ -1002,7 +1005,6 @@ Examples of rejected requests include:
 - Enabling consumption while invalid.
 - Resetting data outside `STOPPED`.
 - Modifying validity while consumption is enabled.
-- Using a Kafka topic different from the configured topic.
 - Starting consumption before initialization completes.
 
 Each distinct failure condition must have a distinct exception type.
@@ -1191,8 +1193,13 @@ The validity API is an acknowledgment of recovery, not the recovery operation it
 
 ## 10. Ingestor Configuration
 
-Ingestor uses Spring Boot configuration properties and environment variables. \
-Runtime configuration must not be hard-coded in Java.
+Ingestor distinguishes between configuration and settings:
+
+- Configuration defines static application properties loaded at startup.
+- Settings define mutable operational properties controlled through REST APIs.
+
+Configuration uses Spring Boot properties and environment variables.
+Runtime settings are maintained in memory not be hard-coded in Java.
 
 ### 10.1 Kafka Configuration
 
@@ -1236,7 +1243,7 @@ Configuration includes:
 - Logging levels.
 - REST error-handling configuration where required.
 
-### 10.4 Consumer Configuration
+### 10.4 Consumer Settings
 
 Ingestor must start with Kafka consumption disabled. \
 The consumer must not automatically begin processing when the Spring Boot application starts. \
