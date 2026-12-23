@@ -416,6 +416,16 @@ The event-processing workflow is synchronous.
 
 The next event must not be processed before the current event finishes successfully.
 
+Before starting each event, Ingestor must check the consumer enablement setting.
+
+- If enabled, Ingestor may start processing the next event.
+- If disabled, Ingestor must not start processing another event.
+- An event already being processed must continue until completion or failure.
+
+Checking the setting and starting event processing must be synchronized with runtime setting changes.
+
+Kafka offsets must not be committed for unprocessed events.
+
 ### 6.1 Receive Event
 
 Ingestor receives:
@@ -645,39 +655,45 @@ Consumption begins only after an explicit REST API request.
 | From | To | Trigger |
 |---|---|---|
 | `STOPPED` | `RUNNING` | Enable consumer API |
-| `RUNNING` | `STOPPED` | Disable consumer API |
+| `RUNNING` | `STOPPED` | Consumer disabled and no current event remains |
 | `RUNNING` | `FAILED` | Automatic processing failure |
 | `STOPPED` | `FAILED` | Developer/QA marks validity invalid |
 | `FAILED` | `STOPPED` | Developer/QA marks validity valid |
 | `STOPPED` | `STOPPED` | Data reset |
 
-The consumer-disable operation must be synchronized with the event-processing workflow.
+The consumer-disable operation must be synchronized with the start of new event processing.
 
 When a disable request is accepted:
 
-1. Prevent new events from entering processing.
-2. Allow the active event, if any, to complete.
-3. Wait for successful persistence and Kafka offset commit.
-4. Stop Kafka consumption.
-5. Transition to `STOPPED`.
+1. Set consumer enablement to false.
+2. Prevent new events from entering processing.
+3. Return HTTP `200 OK` without waiting for the current event to complete.
 
-During disablement, the operational state remains `RUNNING` until consumption stops.
+An event already being processed continues independently of the REST request.
 
-If the active event fails, Ingestor follows the normal processing failure workflow and transitions to `FAILED`.
+If the current event completes successfully, Ingestor transitions to `STOPPED`.
 
-A successful disable operation guarantees that no additional events are processed until consumption is enabled again.
+If there is no current event, a valid Ingestor transitions directly to `STOPPED`.
+
+If the current event fails, Ingestor follows the normal processing failure workflow and transitions to `FAILED`.
+
+A successful disable request guarantees that no new event starts processing until consumption is enabled again.
+
+It does not guarantee that the current event has completed.
 
 ### 7.5 Invalid Operations
 
 | Current State | Operation | Reason |
 |---|---|---|
 | `RUNNING` | Enable consumer | Already enabled |
-| `RUNNING` | Disable while another disable operation is pending | Consumer disablement is already in progress |
 | `RUNNING` | Reset data | Consumer must be stopped |
 | `RUNNING` | Set validity invalid through API | Consumer must be disabled first |
 | `FAILED` | Enable consumer | Invalid state cannot consume |
 | `FAILED` | Reset data | Invalid state must be manually certified first |
-| `STOPPED` | Disable consumer | Already disabled |
+
+Consumer disablement is idempotent. \
+Repeated disable requests return HTTP `200 OK` without modifying the current event-processing workflow. \
+Disabling an already disabled consumer is a valid operation.
 
 Invalid operations must raise dedicated application exceptions. \
 Rejected operations must not modify the operational state.
