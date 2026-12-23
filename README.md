@@ -651,18 +651,28 @@ Consumption begins only after an explicit REST API request.
 | `FAILED` | `STOPPED` | Developer/QA marks validity valid |
 | `STOPPED` | `STOPPED` | Data reset |
 
-The consumer-disable operation must be synchronized with the event-processing workflow. \
-An event remains active from the beginning of processing until successful offset commit or processing failure. \
-If an event is actively being processed, the disable request must return HTTP `409 Conflict`. \
-Otherwise, the consumer must prevent new processing, stop consumption, and transition to `STOPPED`. \
-A successful disable operation guarantees that no additional events are processed until consumption is enabled again.
+The consumer-disable operation must be synchronized with the event-processing workflow.
+
+When a disable request is accepted:
+
+1. Prevent new events from entering processing.
+2. Allow the active event, if any, to complete.
+3. Wait for successful persistence and Kafka offset commit.
+4. Stop Kafka consumption.
+5. Transition to `STOPPED`.
+
+During disablement, the operational state remains `RUNNING` until consumption stops.
+
+If the active event fails, Ingestor follows the normal processing failure workflow and transitions to `FAILED`.
+
+A successful disable operation guarantees that no additional events are processed until consumption is enabled again..
 
 ### 7.5 Invalid Operations
 
 | Current State | Operation | Reason |
 |---|---|---|
 | `RUNNING` | Enable consumer | Already enabled |
-| `RUNNING` | Disable during active processing | Cannot interrupt an in-flight event |
+| `RUNNING` | Disable while another disable operation is pending | Consumer disablement is already in progress |
 | `RUNNING` | Reset data | Consumer must be stopped |
 | `RUNNING` | Set validity invalid through API | Consumer must be disabled first |
 | `FAILED` | Enable consumer | Invalid state cannot consume |
@@ -802,17 +812,30 @@ Result:
 Preconditions:
 
 - Current state is `RUNNING`.
-- No event is actively being processed.
+- No consumer-disable operation is already pending.
 
-Result:
+Processing:
+
+- Prevent new events from entering processing.
+- Wait for the active event, if any, to complete.
+- Do not interrupt active event processing.
+- Do not commit offsets for unprocessed Kafka records.
+
+Successful result:
 
 - Kafka consumption stops.
 - State becomes `STOPPED`.
+- Return HTTP `200 OK` with an empty response body.
 
-If an event is actively being processed, return HTTP `409 Conflict` without changing the operational state. \
-The operation must not interrupt event processing or commit offsets for unprocessed Kafka records. \
-HTTP `200 OK` is returned only after consumption has stopped. \
-The caller may retry a rejected disable request.
+Failure result:
+
+- If the active event fails, transition to `FAILED` and return HTTP `500 Internal Server Error`.
+- If the disablement timeout expires, return HTTP `500 Internal Server Error`.
+- A timeout must not interrupt the active event or cancel the pending disable operation.
+- Consumption must remain blocked for new events until the pending disable operation completes.
+
+The caller must not assume that consumption has stopped after an unsuccessful disable response.
+The caller should inspect the operational status before performing additional operations.
 
 **Read Settings**
 
@@ -1071,7 +1094,7 @@ REST errors use the shared exception architecture described in Section 9.
 Examples of rejected requests include:
 
 - Enabling an already enabled consumer.
-- Disabling a consumer during event processing.
+- Disabling a consumer while another disable operation is pending.
 - Enabling consumption while invalid.
 - Resetting data outside `STOPPED`.
 - Modifying validity while consumption is enabled.
@@ -1128,7 +1151,8 @@ The implementation must distinguish at least the following error conditions:
 | Kafka offset commit failure | Offset cannot be committed |
 | Consumer already enabled | Enable requested while running |
 | Consumer already disabled | Disable requested while stopped |
-| Consumer busy | Disable requested during active processing |
+| Consumer disablement pending | Another disable operation is already in progress |
+| Consumer disablement timeout | Consumer did not stop within the configured timeout |
 | Invalid operational state | Operation prohibited in current state |
 | Consumer initialization failure | Consumer cannot be started |
 | Invalid validity transition | Certification change violates state rules |
@@ -1325,6 +1349,7 @@ Configuration includes:
 - Actuator health endpoint exposure.
 - Logging levels.
 - REST error-handling configuration where required.
+- Consumer disablement timeout (default: 30 seconds).
 
 ### 10.4 Consumer Settings
 
