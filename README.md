@@ -665,7 +665,7 @@ During disablement, the operational state remains `RUNNING` until consumption st
 
 If the active event fails, Ingestor follows the normal processing failure workflow and transitions to `FAILED`.
 
-A successful disable operation guarantees that no additional events are processed until consumption is enabled again..
+A successful disable operation guarantees that no additional events are processed until consumption is enabled again.
 
 ### 7.5 Invalid Operations
 
