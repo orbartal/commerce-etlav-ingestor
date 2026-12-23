@@ -230,7 +230,7 @@ Ingestor contains the following logical components:
 | Event Storage | Persists event envelopes in MinIO |
 | Operational State | Maintains consumer enablement and validity |
 | Event Registry | Tracks successfully stored event identifiers in memory |
-| Statistics | Maintains process-lifetime event counters |
+| Statistics | Maintains in-memory event counters since the last data reset or application startup |
 | REST Controller | Exposes control, status, and inspection APIs |
 | Error and Tracing | Produces structured errors and diagnostic logs |
 
