@@ -350,7 +350,7 @@ MVP is not intended to provide production-grade throughput, resilience, or multi
 | Original event payload | Preserved unchanged | Preserved unchanged |
 | Ingestion metadata | Basic timestamps | Extended metadata |
 | Duplicate detection | In-memory event identifiers | Persistent, scalable deduplication |
-| Event identifier API | Complete in-memory collection | Pagination and persistent lookup |
+| Event identifier API | Paginated in-memory collection | Persistent event lookup |
 | Operational state | Three states | Richer lifecycle model |
 | Consumer control | Explicit REST API | Automated orchestration where appropriate |
 | Offset management | Manual sequential commits | Scalable offset and recovery management |
@@ -727,6 +727,17 @@ Ingestor exposes exactly nine REST endpoints in MVP:
 | GET | `/api/v1/events` | List successfully stored event identifiers |
 | GET | `/actuator/health` | Read Spring Boot application health |
 
+### Successful POST Responses
+
+All successful POST operations return:
+
+- HTTP `200 OK`.
+- An empty response body.
+- An `X-Request-Id` response header containing the request UUID.
+
+POST operations modify operational state but do not return updated state objects.
+Clients use the corresponding GET APIs to retrieve the current state.
+
 ### 8.2 Consumer Enablement
 
 **Modify**
@@ -776,20 +787,27 @@ Result:
 
 The operation must fail rather than interrupt an event during MinIO persistence or Kafka offset commit.
 
-**Read**
+**Read Settings**
 
 ```text
-GET /api/v1/kafka/consumer/topic/{topicName}/enable
+GET /api/v1/settings
 ```
 
 Example response:
 
 ```json
 {
-  "topicName": "stores.commerce.events",
-  "enabled": false
+  "requestId": "b5a62c2e-718e-49fa-88b4-faf8e2ab85f3",
+  "consumer": {
+    "enable": false
+  }
 }
 ```
+
+Returns the current runtime settings of Ingestor.
+
+The MVP supports one consumer with one configurable setting.
+Future versions may expose additional consumer settings.
 
 ### 8.3 Data Reset
 
@@ -942,16 +960,35 @@ The event counters and timestamps are reset through the data-reset API.
 ### 8.6 Successfully Stored Events
 
 ```text
-GET /api/v1/events
+GET /api/v1/events?index=0&size=10
 ```
 
-Returns the unique event identifiers successfully stored by the current Ingestor process since the last reset.
+Returns a page of unique event identifiers successfully stored since the last data reset or application startup.
 
-Example response:
+#### Request Parameters
+
+| Parameter | Type | Default | Description |
+|---|---|---|---|
+| `index` | Integer | 0 | Zero-based page index |
+| `size` | Integer | 10 | Maximum number of items per page |
+
+Pagination rules:
+
+- `index` must be greater than or equal to 0.
+- `size` must be between 1 and 1000.
+- Invalid parameters return HTTP `400 Bad Request`.
+- A page beyond the available results returns an empty collection.
+
+#### Response
 
 ```json
 {
-  "eventIds": [
+  "requestId": "b5a62c2e-718e-49fa-88b4-faf8e2ab85f3",
+  "index": 0,
+  "size": 10,
+  "totalCount": 2,
+  "responseCount": 2,
+  "items": [
     {
       "eventId": "a7f00000-0000-4000-8000-000000000001",
       "datasetId": "550e8400-e29b-41d4-a716-446655440000"
@@ -960,27 +997,29 @@ Example response:
       "eventId": "b8200000-0000-4000-8000-000000000002",
       "datasetId": "550e8400-e29b-41d4-a716-446655440000"
     }
-  ],
-  "count": 2
+  ]
 }
 ```
 
-Each item contains:
+| Field | Description |
+|---|---|
+| `requestId` | Unique REST request UUID |
+| `index` | Requested page index |
+| `size` | Requested maximum page size |
+| `totalCount` | Total unique event identifiers in the registry |
+| `responseCount` | Number of items returned in the current response |
+| `items` | Unique successfully stored event identifiers |
 
-- `eventId`
-- `datasetId`
+Events are ordered by their first successful storage.
+Duplicate deliveries do not create additional entries or change their ordering.
 
-The response must not contain complete original event payloads. \
-The `count` equals the number of returned unique identifiers.
+Tester should retrieve all pages while the consumer is stopped.
 
-For MVP:
+MVP limitations:
 
-- No pagination.
 - No persistent event registry.
 - No historical lookup after process restart.
 - No event payload retrieval.
-
-Future versions may add pagination and persistent event lookup.
 
 ### 8.7 Application Health
 
@@ -1736,7 +1775,6 @@ Possible future capabilities include:
 - Higher-throughput event ingestion.
 - Persistent event identifier tracking.
 - Persistent operational state and counters.
-- Pagination for event inspection APIs.
 - Multiple concurrent datasets and tests.
 - Test UUID-aware operational state.
 - Dataset-specific reset and inspection.
