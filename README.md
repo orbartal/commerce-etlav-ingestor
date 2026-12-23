@@ -684,16 +684,21 @@ Rejected operations must not modify the operational state.
 
 ### 7.6 Validity Certificate
 
-Validity is a human-controlled operational certification. \
-It is **not** a deterministic health check. \
-A valid state means that a developer or QA engineer has accepted responsibility for considering Ingestor ready for use. \
-Ingestor may automatically change validity from valid to invalid when processing fails. \
-During the current process lifetime, Ingestor must never automatically restore validity from invalid to valid. \
-Validity is maintained in memory and is not preserved across application restarts. \
-A newly initialized application starts with valid operational validity and disabled consumption. \
-Application initialization does not certify the correctness of existing Kafka or MinIO data.
+Validity is an operational property maintained in memory. \
+It is **not** a deterministic health check.
 
-Only an explicit call to:
+Validity follows these rules:
+
+- Successful application initialization sets validity to valid.
+- Processing failures automatically set validity to invalid.
+- Manual certification may change validity while consumption is disabled.
+- Invalid validity must not be automatically restored during the current process lifetime.
+- Validity is not preserved across application restarts.
+
+Application initialization does not certify the correctness of existing Kafka or MinIO data. \
+Tester is responsible for verifying pipeline readiness before enabling consumption.
+
+During the current process lifetime, only an explicit call to:
 
 ```text
 POST /api/v1/state/valid/true
@@ -1280,7 +1285,7 @@ The MVP should retain sufficient identifiers for manual investigation without im
 
 ### 9.9 Manual Recovery
 
-After a processing failure, Ingestor remains `FAILED`.
+After a processing failure, Ingestor remains `FAILED` until manual certification or successful application restart.
 
 A developer or QA engineer must:
 
@@ -1289,7 +1294,7 @@ A developer or QA engineer must:
 3. Identify the failure cause.
 4. Repair the underlying issue manually.
 5. Decide whether the previous test can be repeated.
-6. Explicitly restore Ingestor validity through REST API.
+6. Explicitly restore Ingestor validity through REST API if Ingestor is still in `FAILED`.
 7. Prepare the next test through Tester.
 
 The validity API is an acknowledgment of recovery, not the recovery operation itself.
@@ -1717,7 +1722,7 @@ When a test fails:
 - No automatic cleanup is performed.
 
 A developer or QA engineer must investigate the failure before another test begins. \
-If Ingestor entered `FAILED`, manual recovery and explicit validity certification are required.
+If Ingestor remains in `FAILED`, manual recovery and explicit validity certification are required.
 
 ### 11.10 InfraGate Contracts
 
@@ -1834,6 +1839,10 @@ Implementation should include tests for:
 - Event counter correctness.
 - Valid and invalid state transitions.
 - Consumer enablement and disablement.
+- Graceful consumer disablement during active event processing.
+- Prevention of new event processing during disablement.
+- Consumer disablement timeout and failure handling.
+- Rejection of concurrent disable requests.
 - Data reset preconditions.
 - Manual validity certification.
 - REST error responses.
