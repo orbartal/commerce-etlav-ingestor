@@ -715,12 +715,6 @@ with the following request body:
 
 may restore validity.
 
-```text
-POST /api/v1/state/valid/true
-```
-
-may restore validity.
-
 This call:
 
 - Changes the validity flag.
@@ -804,11 +798,7 @@ Request body:
 
 ```json
 {
-  "requestId": "b5a62c2e-718e-49fa-88b4-faf8e2ab85f3",
-  "consumer": {
-    "enable": false
-  },
-  "valid": true
+  "enable": true
 }
 ```
 
@@ -876,7 +866,8 @@ Example response:
   "requestId": "b5a62c2e-718e-49fa-88b4-faf8e2ab85f3",
   "consumer": {
     "enable": false
-  }
+  },
+  "valid": true
 }
 ```
 
