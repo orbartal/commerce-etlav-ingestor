@@ -228,7 +228,8 @@ Ingestor contains the following logical components:
 | Kafka Consumer | Receives Kafka messages and manages offsets |
 | Event Processor | Validates technical identifiers and coordinates persistence |
 | Event Storage | Persists event envelopes in MinIO |
-| Operational State | Maintains consumer enablement and validity |
+| Runtime Settings | Maintains consumer enablement and validity in memory |
+| Operational State | Tracks the current event and derives the operational state |
 | Event Registry | Tracks successfully stored event identifiers in memory |
 | Statistics | Maintains in-memory event counters since the last data reset or application startup |
 | REST Controller | Exposes settings, state, control, and inspection APIs |
@@ -292,7 +293,8 @@ Contains original events and ingestion metadata.
 **Transient operational data**
 
 Stored in Ingestor memory.  \
-Contains event identifiers, counters, timestamps, and operational state.  \
+Contains runtime settings, current-event information, event identifiers, counters, timestamps, and error details.  \
+Operational state is derived from runtime settings and current-event information.  \
 Ingestor does not use an additional database in MVP.
 
 ---
@@ -414,7 +416,26 @@ The normal flow is:
 
 The event-processing workflow is synchronous.
 
-The next event must not be processed before the current event finishes successfully.
+The next event must not start processing before the current event completes successfully.
+
+Before admitting an event into processing, Ingestor must check consumer enablement and validity.
+
+- If enabled and valid, Ingestor may start processing the next event.
+- If disabled or invalid, Ingestor must not start processing another event.
+- An event already being processed must continue until completion or failure.
+
+Admission must atomically check the settings and set `hasCurrentEvent` to true.
+Initially, `currentEventId` is null.
+Once the event identifier is validated, Ingestor sets `currentEventId` to the event UUID.
+
+The event remains active until all processing steps, including offset commit and statistics updates, have completed.
+On success, Ingestor clears `currentEventId` and sets `hasCurrentEvent` to false in one operation.
+On failure, Ingestor follows the processing failure workflow in Section 6.11.
+
+Event admission, completion, and runtime setting changes must be synchronized.
+The synchronization must not block a disable request for the duration of event processing.
+
+Kafka offsets must not be committed for unprocessed events.
 
 ### 6.1 Receive Event
 
@@ -437,6 +458,12 @@ Ingestor validates:
 - The event contains a valid `eventId` UUID.
 - The event contains a valid `datasetId` UUID.
 - The Kafka message key matches the event's `datasetId`.
+
+Once Ingestor validates the event's `eventId` UUID, it records it as `currentEventId`.
+The identifier remains available while the event is being processed.
+
+If the event identifier cannot be extracted or is invalid, `currentEventId` remains null.
+The event is still active until failure handling completes.
 
 Invalid technical identifiers cause processing failure.
 
@@ -588,9 +615,15 @@ Any unexpected failure during validation, persistence, or offset commit causes I
 1. Record the failure.
 2. Update failure statistics.
 3. Log diagnostic information.
-4. Disable Kafka consumption.
-5. Mark operational validity as invalid.
-6. Enter `FAILED`.
+4. Set the consumer enablement setting to false.
+5. Set the validity setting to false.
+6. Clear `currentEventId` and set `hasCurrentEvent` to false.
+7. Expose the derived operational state `FAILED`.
+
+Steps 4–6 form one synchronized failure-state update.
+
+No new event may start after a processing failure.
+Failure details, including available event identifiers, must be preserved before clearing current-event information.
 
 No automatic retry, dead-letter queue, or recovery mechanism is required in MVP.
 
@@ -598,12 +631,13 @@ No automatic retry, dead-letter queue, or recovery mechanism is required in MVP.
 
 ## 7. State Management
 
-Ingestor has an explicit operational state model.
+Ingestor distinguishes between static configuration, runtime settings, and operational state.
 
-Its lifecycle state is derived from two binary properties:
+Its lifecycle state is derived from three properties:
 
-1. Consumer enablement.
-2. Operational validity.
+1. Consumer enablement setting.
+2. Validity setting.
+3. Whether an event is currently being processed.
 
 Event collection emptiness is an independent property.
 
@@ -611,31 +645,50 @@ Event collection emptiness is an independent property.
 
 | Property | Values | Meaning |
 |---|---|---|
-| Consumer | Enabled / Disabled | Whether Kafka consumption is enabled |
+| Consumer enablement | Enabled / Disabled | Runtime setting that permits new event processing |
+| Validity | Valid / Invalid | Runtime setting that certifies Ingestor for use |
+| `hasCurrentEvent` | true / false | Whether an event is currently being processed |
+| `currentEventId` | UUID / null | Validated identifier of the current event, if available |
 | Events | Empty / Non-empty | Whether the in-memory successful-event registry contains entries |
-| Validity | Valid / Invalid | Whether Ingestor is operationally certified for use |
+
+Runtime settings can be modified using REST APIs.
+Operational state cannot be modified directly through REST APIs.
+
+When `hasCurrentEvent` is false, `currentEventId` must be null.
+When `hasCurrentEvent` is true, the identifier may be null until a valid UUID is available.
 
 ### 7.2 Operational States
 
-| State | Consumer | Events | Validity |
+| State | Consumer Enablement | Has Current Event | Validity |
 |---|---|---|---|
-| `STOPPED` | Disabled | Empty / Non-empty | Valid |
-| `RUNNING` | Enabled | Empty / Non-empty | Valid |
-| `FAILED` | Disabled | Empty / Non-empty | Invalid |
+| `STOPPED` | Disabled | false | Valid |
+| `RUNNING` | Enabled | false | Valid |
+| `RUNNING` | Enabled | true | Valid |
+| `RUNNING` | Disabled | true | Valid |
+| `FAILED` | Disabled | false | Invalid |
 
-The fourth possible combination, Enabled + Invalid, is prohibited.
+Only these five combinations are valid.
 
-Events do not determine the operational state.
+An invalid Ingestor must have consumption disabled and no active event after failure handling completes.
+When valid, Ingestor is `RUNNING` if consumption is enabled or an event is active.
+Otherwise, it is `STOPPED`.
+
+The operational state is derived from these properties and is not an independently mutable flag.
+All properties must be read as one consistent snapshot.
+
+Event collection emptiness does not determine the operational state.
 
 ### 7.3 Initial State
 
 After successful application initialization:
 
-- Consumer is disabled.
-- Validity is valid.
+- Consumer enablement is false.
+- Validity is true.
+- `hasCurrentEvent` is false.
+- `currentEventId` is null.
 - Event registry is empty.
 - Counters are initialized.
-- Operational state is `STOPPED`.
+- Derived operational state is `STOPPED`.
 
 Ingestor must not automatically start consuming Kafka events. \
 Consumption begins only after an explicit REST API request.
@@ -645,42 +698,45 @@ Consumption begins only after an explicit REST API request.
 | From | To | Trigger |
 |---|---|---|
 | `STOPPED` | `RUNNING` | Enable consumer API |
-| `RUNNING` | `STOPPED` | Disable consumer API |
+| `RUNNING` | `STOPPED` | Consumer disabled and no current event remains |
 | `RUNNING` | `FAILED` | Automatic processing failure |
 | `STOPPED` | `FAILED` | Developer/QA marks validity invalid |
 | `FAILED` | `STOPPED` | Developer/QA marks validity valid |
 | `STOPPED` | `STOPPED` | Data reset |
 
-The consumer-disable operation must be synchronized with the event-processing workflow.
+The consumer-disable operation must be synchronized with the start of new event processing.
 
 When a disable request is accepted:
 
-1. Prevent new events from entering processing.
-2. Allow the active event, if any, to complete.
-3. Wait for successful persistence and Kafka offset commit.
-4. Stop Kafka consumption.
-5. Transition to `STOPPED`.
+1. Set consumer enablement to false.
+2. Prevent new events from entering processing.
+3. Return HTTP `200 OK` without waiting for the current event to complete.
 
-During disablement, the operational state remains `RUNNING` until consumption stops.
-
-If the active event fails, Ingestor follows the normal processing failure workflow and transitions to `FAILED`.
-
-A successful disable operation guarantees that no additional events are processed until consumption is enabled again.
+An event already being processed continues independently of the REST request. \
+While that event is active, `hasCurrentEvent` remains true and the operational state remains `RUNNING`. \
+If the current event completes successfully while consumption is disabled, Ingestor becomes `STOPPED`. \
+If there is no current event, a valid Ingestor becomes `STOPPED` immediately. \
+If the current event fails, Ingestor follows the normal processing failure workflow and becomes `FAILED`. \
+A successful disable request guarantees that no new event starts processing until consumption is enabled again. \
+It does not guarantee that the current event has completed. \
+The caller can query `GET /api/v1/state` to determine whether an event remains active.
 
 ### 7.5 Invalid Operations
 
 | Current State | Operation | Reason |
 |---|---|---|
-| `RUNNING` | Enable consumer | Already enabled |
-| `RUNNING` | Disable while another disable operation is pending | Consumer disablement is already in progress |
-| `RUNNING` | Reset data | Consumer must be stopped |
-| `RUNNING` | Set validity invalid through API | Consumer must be disabled first |
+| `RUNNING` | Enable consumer | Consumer is already enabled, or a current event is still active |
+| `RUNNING` | Reset data | Consumer must be disabled and no event may be active |
+| `RUNNING` | Modify validity through API | Consumer must be disabled and no event may be active |
 | `FAILED` | Enable consumer | Invalid state cannot consume |
 | `FAILED` | Reset data | Invalid state must be manually certified first |
-| `STOPPED` | Disable consumer | Already disabled |
+
+Consumer disablement is idempotent. \
+Repeated disable requests return HTTP `200 OK` without modifying the current event-processing workflow. \
+Disabling an already disabled consumer is a valid operation.
 
 Invalid operations must raise dedicated application exceptions. \
-Rejected operations must not modify the operational state.
+Rejected operations must not modify settings, current-event information, or operational state.
 
 ### 7.6 Validity Certificate
 
@@ -692,7 +748,7 @@ Validity follows these rules:
 
 - Successful application initialization sets validity to valid.
 - Processing failures automatically set validity to invalid.
-- Manual certification may change validity while consumption is disabled.
+- Manual certification may change validity only while consumption is disabled and no event is active.
 - Invalid validity must not be automatically restored during the current process lifetime.
 - Validity is not preserved across application restarts.
 
@@ -744,7 +800,7 @@ Answers whether the Spring Boot application is running and healthy.
 GET /api/v1/state
 ```
 
-Answers whether Ingestor is operationally valid, whether its consumer is enabled, and what events it has processed. \
+Returns the derived operational state, current-event information, counters, and relevant runtime context. \
 An application may be healthy while Ingestor is operationally `FAILED`. \
 These are different conditions, not contradictory results. \
 Both APIs should be used by Tester.
@@ -814,44 +870,51 @@ The Kafka topic is defined in the application configuration.
 
 Preconditions:
 
-- Current state is `STOPPED`.
-- Validity is valid.
+- Consumer enablement is false.
+- Validity is true.
+- `hasCurrentEvent` is false.
 - Consumer initialization is complete.
+- Derived operational state is `STOPPED`.
+
+Precondition checks and the enablement update must be synchronized with other control operations.
 
 Result:
 
-- Kafka consumption starts.
-- State becomes `RUNNING`.
+- Consumer enablement is set to true.
+- Ingestor may start processing Kafka events.
+- Derived operational state becomes `RUNNING`.
 
 **Disable (`false`)**
 
-Preconditions:
-
-- Current state is `RUNNING`.
-- No consumer-disable operation is already pending.
+The disable operation is allowed in every operational state.
 
 Processing:
 
+- Set the consumer enablement setting to false.
 - Prevent new events from entering processing.
-- Wait for the active event, if any, to complete.
-- Do not interrupt active event processing.
+- Do not interrupt the current event.
+- Do not wait for the current event to complete.
 - Do not commit offsets for unprocessed Kafka records.
 
 Successful result:
 
-- Kafka consumption stops.
-- State becomes `STOPPED`.
+- The consumer enablement setting is false.
 - Return HTTP `200 OK` with an empty response body.
 
-Failure result:
+Repeated disable requests return the same successful response.
 
-- If the active event fails, transition to `FAILED` and return HTTP `500 Internal Server Error`.
-- If the disablement timeout expires, return HTTP `500 Internal Server Error`.
-- A timeout must not interrupt the active event or cancel the pending disable operation.
-- Consumption must remain blocked for new events until the pending disable operation completes.
+A processing failure occurring after disablement is handled independently of the REST request.
 
-The caller must not assume that consumption has stopped after an unsuccessful disable response.
-The caller should inspect the operational state before performing additional operations.
+The caller must not assume that the current event has completed after a successful disable response.
+
+The caller should query `GET /api/v1/state` to determine whether event processing has completed.
+When `hasCurrentEvent` is false, there is no active event.
+
+A valid Ingestor with consumption disabled and no active event is `STOPPED`.
+If the event failed, the operational state is `FAILED`.
+
+Tester must distinguish successful completion from processing failure.
+
 
 **Read Settings**
 
@@ -888,9 +951,14 @@ Future versions may expose additional settings, including settings specific to i
 POST /api/v1/data/reset
 ```
 
-Precondition:
+Preconditions:
 
-- Current state must be `STOPPED`.
+- Consumer enablement is false.
+- Validity is true.
+- `hasCurrentEvent` is false.
+- Derived operational state is `STOPPED`.
+
+Precondition checks and the data reset must be synchronized with runtime setting changes and event admission.
 
 The operation clears:
 
@@ -912,7 +980,8 @@ The operation does not:
 
 After a successful reset, Ingestor remains `STOPPED`.
 
-A reset request from `RUNNING` or `FAILED` must throw a dedicated exception and leave the state unchanged.
+A reset request from `RUNNING` or `FAILED` must return HTTP `409 Conflict` through a dedicated exception.
+A rejected reset must not modify settings, operational data, or operational state.
 
 **Read**
 
@@ -952,15 +1021,19 @@ Request body:
 |---|---|---|---|
 | `valid` | Boolean | Yes | Requested validity certification |
 
-Precondition:
+Preconditions:
 
-- Kafka consumer must be disabled.
+- Consumer enablement is false.
+- `hasCurrentEvent` is false.
+
+Precondition checks and the validity update must be synchronized with runtime setting changes and event admission.
+A request that conflicts with these preconditions must return HTTP `409 Conflict`.
 
 **Set invalid (`false`)**
 
 - Allowed from `STOPPED`.
 - Changes validity to invalid.
-- State becomes `FAILED`.
+- Derived operational state becomes `FAILED`.
 
 This supports manual invalidation when a developer discovers a problem through logs, event data, or investigation.
 
@@ -968,7 +1041,7 @@ This supports manual invalidation when a developer discovers a problem through l
 
 - Allowed from `FAILED`.
 - Changes validity to valid.
-- State becomes `STOPPED`.
+- Derived operational state becomes `STOPPED`.
 
 This is a manual developer/QA certification. \
 It does not perform recovery or validation automatically.
@@ -1000,20 +1073,25 @@ Example response:
 {
   "requestId": "b5a62c2e-718e-49fa-88b4-faf8e2ab85f3",
   "state": "RUNNING",
-  "consumerEnabled": true,
+  "consumerEnabled": false,
   "valid": true,
+  "hasCurrentEvent": true,
+  "currentEventId": "9fda4bd2-f2d3-48d2-84cb-509b77d4d74c",
   "consumerGroup": "commerce-etlav-ingestor",
   "kafkaTopic": "stores.commerce.events",
   "minioBucket": "stores.commerce.events",
-  "consumedEventCount": 100,
+  "consumedEventCount": 101,
   "storedEventCount": 100,
   "uniqueEventCount": 100,
   "failedEventCount": 0,
-  "lastConsumedAt": "2026-10-19T14:00:00Z",
+  "lastConsumedAt": "2026-10-19T14:00:02Z",
   "lastStoredAt": "2026-10-19T14:00:01Z",
   "lastError": null
 }
 ```
+
+This example shows an event still being processed after a successful consumer-disable request.
+No new event can start while consumer enablement is false.
 
 ### State Fields
 
@@ -1021,11 +1099,13 @@ Example response:
 |---|---|
 | `requestId` | Unique REST request UUID |
 | `state` | Derived operational state: `STOPPED`, `RUNNING`, or `FAILED` |
-| `consumerEnabled` | Whether Kafka consumption is enabled |
-| `valid` | Current validity certification |
-| `consumerGroup` | Configured Kafka consumer group |
-| `kafkaTopic` | Configured Kafka topic |
-| `minioBucket` | Configured MinIO bucket |
+| `consumerEnabled` | Boolean snapshot of the setting that permits new event processing |
+| `valid` | Boolean snapshot of current validity certification |
+| `hasCurrentEvent` | Boolean indicating whether an event is currently being processed |
+| `currentEventId` | Validated UUID of the current event, or null if unavailable or no event is active |
+| `consumerGroup` | Configured Kafka consumer group (read-only context) |
+| `kafkaTopic` | Configured Kafka topic (read-only context) |
+| `minioBucket` | Configured MinIO bucket (read-only context) |
 | `consumedEventCount` | Total Kafka deliveries received |
 | `storedEventCount` | Total successful MinIO writes |
 | `uniqueEventCount` | Distinct successfully stored event identifiers |
@@ -1037,6 +1117,21 @@ Example response:
 Counters are maintained in memory. \
 Duplicate deliveries may increase `consumedEventCount` and `storedEventCount` without increasing `uniqueEventCount`. \
 The event counters and timestamps are reset through the data-reset API.
+
+The response is a consistent read-only snapshot of operational state, current-event information, and statistics.
+All runtime values must represent the same logical observation.
+
+Both current-event fields must be present in every response.
+
+- When no event is active, `hasCurrentEvent` is false and `currentEventId` is null.
+- When an event is active and its UUID is known, `hasCurrentEvent` is true and `currentEventId` contains that UUID.
+- When an event is active but its UUID is not yet available, `hasCurrentEvent` is true and `currentEventId` is null.
+
+The caller must use `hasCurrentEvent`, not the nullability of `currentEventId`, to determine whether an event is active.
+
+The state endpoint cannot modify configuration, settings, or state.
+Use `GET /api/v1/settings` to query runtime settings.
+Use the settings POST endpoints to modify those settings.
 
 ### 8.6 Successfully Stored Events
 
@@ -1094,7 +1189,7 @@ Pagination rules:
 Events are ordered by their first successful storage.
 Duplicate deliveries do not create additional entries or change their ordering.
 
-Tester should retrieve all pages while the consumer is stopped.
+Tester should retrieve all pages while Ingestor is `STOPPED`, with consumption disabled and no active event.
 
 MVP limitations:
 
@@ -1121,10 +1216,10 @@ REST errors use the shared exception architecture described in Section 9.
 Examples of rejected requests include:
 
 - Enabling an already enabled consumer.
-- Disabling a consumer while another disable operation is pending.
+- Enabling a disabled consumer while a current event remains active.
 - Enabling consumption while invalid.
 - Resetting data outside `STOPPED`.
-- Modifying validity while consumption is enabled.
+- Modifying validity while consumption is enabled or an event remains active.
 - Starting consumption before initialization completes.
 
 Each distinct failure condition must have a distinct exception type.
@@ -1176,13 +1271,10 @@ The implementation must distinguish at least the following error conditions:
 | Kafka key mismatch | Message key differs from event dataset |
 | MinIO persistence failure | Object write unsuccessful |
 | Kafka offset commit failure | Offset cannot be committed |
-| Consumer already enabled | Enable requested while running |
-| Consumer already disabled | Disable requested while stopped |
-| Consumer disablement pending | Another disable operation is already in progress |
-| Consumer disablement timeout | Consumer did not stop within the configured timeout |
-| Invalid operational state | Operation prohibited in current state |
+| Consumer already enabled | Enable requested when the consumer enablement setting is true |
+| Invalid operational state | Enable requested while invalid or while a disabled consumer still has an active event |
 | Consumer initialization failure | Consumer cannot be started |
-| Invalid validity transition | Certification change violates state rules |
+| Invalid validity transition | Certification requested while enabled, during active processing, or from a prohibited state |
 | Data reset rejected | Reset requested outside `STOPPED` |
 
 Each distinct failure condition must have its own error type.
@@ -1233,9 +1325,12 @@ When event processing fails:
 2. Increment the failed-event counter.
 3. Preserve relevant event and infrastructure identifiers.
 4. Emit an ERROR log.
-5. Disable Kafka consumption.
-6. Mark validity invalid.
-7. Expose `FAILED` through the operational state API.
+5. Set consumer enablement to false.
+6. Set validity to false.
+7. Clear `currentEventId` and set `hasCurrentEvent` to false.
+8. Expose the derived `FAILED` state through the operational state API.
+
+Steps 5–7 form one synchronized update, as defined in Section 6.11.
 
 A processing failure must not automatically restore Ingestor to a valid state. \
 If MinIO persistence succeeds but Kafka offset commit fails, the MinIO object remains stored. \
@@ -1325,14 +1420,22 @@ The validity API is an acknowledgment of recovery, not the recovery operation it
 
 ## 10. Ingestor Configuration
 
-Ingestor distinguishes between configuration and settings:
+Ingestor distinguishes between configuration, settings, and state:
 
-- Configuration defines static application properties loaded at startup.
-- Settings define mutable operational properties controlled through REST APIs.
+- **Configuration:** Static application properties loaded at startup.
+- **Settings:** Mutable runtime properties maintained in memory and controlled through REST APIs.
+- **State:** Read-only operational information derived from settings and actual processing.
 
 Configuration uses Spring Boot properties and environment variables. \
-Runtime settings are maintained in memory. \
-Configuration values must not be hard-coded in Java.
+Configuration values must not be hard-coded in Java. \
+Runtime settings include consumer enablement and validity. \
+A processing failure automatically disables consumption and sets validity to false. \
+Operational state includes the derived lifecycle state, current-event information, statistics, and error details. \
+REST APIs may modify settings but cannot directly modify configuration or operational state. \
+The data-reset API clears transient test data when its preconditions are satisfied. \
+
+Use `GET /api/v1/settings` to read settings and `GET /api/v1/state` to read operational state. \
+MVP does not expose a separate configuration API.
 
 ### 10.1 Kafka Configuration
 
@@ -1376,7 +1479,6 @@ Configuration includes:
 - Actuator health endpoint exposure.
 - Logging levels.
 - REST error-handling configuration where required.
-- Consumer disablement timeout (default: 30 seconds).
 
 ### 10.4 Consumer Settings
 
@@ -1403,7 +1505,7 @@ The JSON envelope contains:
 
 ### 10.6 Test Configuration
 
-Tester, not Ingestor, owns asynchronous validation settings.
+Tester, not Ingestor, owns asynchronous validation configuration.
 
 Tester uses Awaitility with configurable Spring Boot properties for:
 
@@ -1419,7 +1521,7 @@ Proposed initial defaults:
 | Polling interval | 500 ms |
 | Maximum timeout | 30 seconds |
 
-These settings belong to Tester configuration and are documented here only as an integration contract.
+These static properties belong to Tester configuration and are documented here only as an integration contract.
 
 ### 10.7 Startup Validation
 
@@ -1442,7 +1544,7 @@ Tester orchestrates the complete test lifecycle.
 
 - Coordinates test preparation and execution.
 - Calls CommerceETLAV microservices through REST APIs.
-- Controls Ingestor operational state.
+- Modifies Ingestor runtime settings and queries its derived operational state.
 - Triggers Generator scenarios.
 - Validates event counts, identifiers, and original event content.
 - Reports test results.
@@ -1481,12 +1583,19 @@ MVP supports one test at a time.
 
 Tester must ensure:
 
-- Ingestor is not consuming during cleanup.
-- Ingestor's in-memory event registry is cleared.
-- Kafka transient event data is cleared.
-- MinIO transient event data is cleared.
-- Generator's persistent scenario data is preserved.
+- Generator publication is disabled and no publication remains active during cleanup.
+- Ingestor is `STOPPED`, with consumer enablement false, validity true, and `hasCurrentEvent` false.
+- Ingestor's in-memory event registry, counters, and transient test data are cleared.
+- Kafka transient event data is cleared from the configured topic.
+- MinIO objects under the selected scenario's dataset prefix are cleared.
+- Generator's persistent scenario data and unrelated MinIO datasets are preserved.
 - The next test starts from a known clean state.
+
+A successful Ingestor disable response alone does not establish that processing has stopped.
+
+Tester must query the operational state and wait for any active event to complete before resetting data or starting cleanup.
+
+Tester also ensures that no external client changes Kafka or MinIO test data during cleanup or validation.
 
 Ingestor does not independently validate scenario boundaries.
 
@@ -1494,29 +1603,40 @@ Ingestor does not independently validate scenario boundaries.
 
 Tester prepares the pipeline using the following sequence:
 
-1. Check Ingestor application health.
-2. Inspect Ingestor operational state.
-3. Disable Ingestor's Kafka consumer if it is running.
-4. If Ingestor is `FAILED`, require developer/QA investigation and manual recovery.
-5. Restore validity through the Ingestor API only after recovery is approved.
-6. Reset Ingestor's in-memory event data.
-7. Request InfraGate to clean Kafka event data.
-8. Request InfraGate to clean MinIO event data.
-9. Verify the infrastructure is clean.
-10. Enable Ingestor's Kafka consumer.
-11. Trigger Generator scenario publication.
+1. Check application health and obtain Generator scenario details, including its fixed `datasetId` and expected event count.
+2. Disable Generator publication and confirm that publication has stopped.
+3. Inspect Ingestor settings and operational state.
+4. Disable Ingestor consumption using `POST /api/v1/settings/consumer/enable` with `enable=false`.
+5. Poll `GET /api/v1/state` until no event is active.
+6. If Ingestor is `FAILED`, require developer/QA investigation and manual recovery before continuing.
+7. If recovery was required, restore validity only after recovery is approved. Verify `STOPPED` in all cases.
+8. Reset Ingestor's in-memory test data and verify that the event registry is empty.
+9. Request InfraGate to reset the Kafka topic and verify that it is empty.
+10. Request InfraGate to delete MinIO objects for the selected dataset and verify successful deletion.
+11. Verify the pipeline is ready for the selected scenario.
+12. Enable Ingestor consumption and confirm the setting is enabled and the state is `RUNNING`.
+13. Enable Generator publication.
 
-Kafka cleanup must leave the configured topic and consumer group ready for the next test.
+The preparation is successful only after all preconditions and cleanup operations succeed.
+Tester then triggers Generator scenario publication as the execution phase.
 
 Tester must ensure that:
 
-- Generator publication is disabled during cleanup.
-- Ingestor consumption is disabled during cleanup.
-- The topic contains no events from previous tests.
-- The consumer group offsets are suitable for consuming all newly published events.
-- Ingestor consumption is successfully enabled before scenario publication begins.
+- Generator publication remains disabled until cleanup has completed.
+- Ingestor remains valid, disabled, and idle until cleanup has completed.
+- No InfraGate preparation is active during infrastructure cleanup.
+- The Kafka topic contains no readable events from previous tests.
+- The Kafka consumer group is ready to consume all newly published events.
+- The selected MinIO dataset prefix is empty.
+- Both Ingestor consumption and Generator publication are enabled before scenario publication begins.
 
-The exact Kafka cleanup mechanism belongs to InfraGate's design.
+If an Ingestor disable request succeeds while an event is active, Tester waits separately for that event to finish.
+Tester uses the polling configuration in Section 10.6.
+A timeout or unexpected failure prevents reset, cleanup, and execution.
+
+Kafka cleanup does not require offsets to return to zero.
+The cleanup mechanism belongs to InfraGate's design.
+Tester is responsible for confirming the configured topic and consumer group are ready for the next test.
 
 ### 11.4 Test Lifecycle Sequence Diagram
 
@@ -1535,106 +1655,134 @@ sequenceDiagram
 
     T->>I: GET /actuator/health
     I-->>T: Application health
+    T->>P: GET /api/v1/scenarios/{scenarioId}
+    P-->>T: Scenario details and datasetId
+    T->>P: GET /api/v1/scenarios/{scenarioId}/events (paged)
+    P-->>T: Expected event identifiers
+    loop Each expected event
+        T->>P: GET /api/v1/scenarios/{scenarioId}/events/{eventId}
+        P-->>T: Original event payload
+    end
 
-      T->>I: GET /api/v1/state
+    T->>P: POST /api/v1/settings/publisher/enable (enable=false)
+    P-->>T: HTTP 200 OK, publication stopped
+
+    T->>I: GET /api/v1/settings
+    I-->>T: Runtime settings
+    T->>I: GET /api/v1/state
     I-->>T: Operational state
+    T->>I: POST /api/v1/settings/consumer/enable (enable=false)
+    I-->>T: HTTP 200 OK, no new events admitted
 
-    opt Ingestor is RUNNING
-        T->>I: POST /api/v1/settings/consumer/enable (enable=false)
-        I-->>T: HTTP 200 OK
+    loop Awaitility until no active event or timeout
+        T->>I: GET /api/v1/state
+        I-->>T: State and hasCurrentEvent
     end
 
     opt Ingestor is FAILED
         Note over T,I: Developer/QA investigates and repairs the failure
-         T->>I: POST /api/v1/settings/validity (valid=true)
-        I-->>T: HTTP 200 OK
+        T->>I: POST /api/v1/settings/validity (valid=true)
+        I-->>T: HTTP 200 OK after approved recovery
     end
 
+    T->>I: GET /api/v1/state
+    I-->>T: STOPPED, valid, disabled and idle
     T->>I: POST /api/v1/data/reset
     I-->>T: HTTP 200 OK
+    T->>I: GET /api/v1/data/empty
+    I-->>T: empty=true
 
-    T->>G: POST /api/v1/kafka/topic/{topicName}
-    G->>K: Clear topic data
+    T->>G: POST Kafka topic reset
+    G->>K: Clear readable topic data
     K-->>G: Cleanup result
-    G-->>T: Kafka cleanup result
+    G-->>T: Reset result
+    T->>G: GET Kafka topic empty
+    G-->>T: Topic is empty
 
-    T->>G: POST /api/v1/minio/events
-    G->>M: Delete event objects
-    M-->>G: Cleanup result
-    G-->>T: MinIO cleanup result
-
-    T->>G: Verify infrastructure is empty
-    G->>K: Inspect Kafka
-    G->>M: Inspect MinIO
-    G-->>T: Clean state confirmed
+    T->>G: DELETE MinIO dataset
+    G->>M: Delete selected dataset objects
+    M-->>G: Deletion and empty verification
+    G-->>T: isDatasetEmpty=true
 
     T->>I: POST /api/v1/settings/consumer/enable (enable=true)
     I-->>T: HTTP 200 OK
+    T->>I: GET /api/v1/state
+    I-->>T: RUNNING, consumerEnabled=true
+    T->>P: POST /api/v1/settings/publisher/enable (enable=true)
+    P-->>T: HTTP 200 OK
 
     Note over T,P: Test Execution
 
-    T->>P: POST /api/v1/scenarios/{scenarioId}/publish
-    P->>K: Publish scenario events
-    K-->>P: Kafka acknowledgments
-    P-->>T: Publication result
+    par Synchronous Generator publication
+        T->>P: POST /api/v1/scenarios/{scenarioId}/publish
+        P->>K: Publish scenario events sequentially
+        K-->>P: Kafka acknowledgments
+        P-->>T: Publication result
+    and Example concurrent Ingestor processing
+        opt One event processed during publication
+            K->>I: Deliver event
+            I->>M: Persist original event and metadata
+            M-->>I: Storage confirmation
+            I->>K: Commit offset
+        end
+    end
 
-    K->>I: Deliver events
-    I->>M: Persist original events and metadata
-    M-->>I: Storage confirmation
-    I->>K: Commit offsets
-
+    Note over I,K: Processing can continue after publication completes
     Note over T,P: Completion and Validation
 
-    T->>P: Query expected and published event counts
-    P-->>T: Generator counts
+    T->>P: POST /api/v1/settings/publisher/enable (enable=false)
+    P-->>T: HTTP 200 OK, publication stopped
 
-    loop Awaitility until expected unique count or timeout
+    loop Awaitility until expected unique count, failure, or timeout
         T->>I: GET /api/v1/state
         I-->>T: Counts and operational state
     end
 
-    loop Awaitility until MinIO count matches or timeout
-        T->>G: Query persisted event count
-        G->>M: List stored objects
-        M-->>G: Object count
-        G-->>T: Persisted count
+    T->>I: POST /api/v1/settings/consumer/enable (enable=false)
+    I-->>T: HTTP 200 OK
+    loop Awaitility until STOPPED, FAILED, or timeout
+        T->>I: GET /api/v1/state
+        I-->>T: State, current event and final counters
     end
 
-    T->>P: GET /api/v1/scenarios/{scenarioId}/events
-    P-->>T: Expected event identifiers
+    Note over T,M: Validate STOPPED and expected counters before preparing stable data
 
-    T->>I: GET /api/v1/events
+    T->>G: POST Kafka topic prepare
+    G-->>T: HTTP 202 Accepted
+    loop Awaitility until READY, FAILED, or timeout
+        T->>G: GET Kafka preparation status
+        G-->>T: Preparation status
+    end
+
+    T->>G: POST MinIO dataset prepare
+    G-->>T: HTTP 202 Accepted
+    loop Awaitility until READY, FAILED, or timeout
+        T->>G: GET MinIO preparation status
+        G-->>T: Preparation status
+    end
+
+    T->>I: GET /api/v1/events (paged)
     I-->>T: Stored event identifiers
+    T->>G: GET Kafka and MinIO event summaries (paged)
+    G-->>T: Event IDs and counts
 
-    T->>G: Retrieve MinIO event identifiers
-    G->>M: List stored events
-    M-->>G: Stored identifiers
-    G-->>T: Stored identifiers
+    Note over T: Compare counts and identifiers across all four sources
 
-    Note over T: Compare identifiers across three sources
+    T->>G: GET Kafka and MinIO details by eventId (paged)
+    G-->>T: Original payloads and adapter metadata
 
-    T->>P: Retrieve original event content
-    P-->>T: Original events
-
-    T->>G: Retrieve persisted event content
-    G->>M: Read event objects
-    M-->>G: Stored event envelopes
-    G-->>T: Stored event envelopes
-
-    Note over T: Compare original Generator and MinIO event content
-
-    alt Test succeeds
-        T->>I: POST /api/v1/settings/consumer/enable (enable=false)
-        I-->>T: HTTP 200 OK
-        Note over T: Report success and preserve test data
-    else Test fails
-        Note over T: Report failure and preserve diagnostic evidence
-        Note over T,I: Developer/QA investigates before another test
-    end
+    Note over T: Compare original Generator, Kafka and MinIO payloads
+    Note over T: Report success only after all validation and teardown checks pass
+    Note over T,M: Preserve test data for inspection
 ```
 
-The diagram describes the logical test workflow. \
-InfraGate's detailed read-only API paths will be finalized in its own design.
+The diagram illustrates the successful first MVP event-flow test.
+The InfraGate operation names refer to the contracts in Section 11.10.
+The publication response does not wait for Ingestor to finish processing all events.
+
+Any failed precondition, processing failure, preparation failure, validation error, or timeout interrupts the successful workflow.
+Tester follows the failed-test and teardown procedure in Section 11.9 instead of continuing to later stages.
+Manual recovery requires developer/QA approval and must not certify a failed test as successful.
 
 ### 11.5 Completion Checks
 
@@ -1642,52 +1790,87 @@ Tester validates the pipeline in six logical stages.
 
 **Stage 1 — Expected Events**
 
-Ask Generator for the selected scenario and its expected event count.
-
-The scenario must be ready for publication.
+Obtain the selected scenario from Generator before execution, including its fixed dataset UUID and expected event count.
+Retrieve expected event identifiers using the Generator event-list API with standard pagination.
+Retrieve each original event using `GET /api/v1/scenarios/{scenarioId}/events/{eventId}`.
 
 **Stage 2 — Publication Completion**
 
 Verify Generator successfully published the expected number of events.
 
-In MVP, Generator publication is synchronous.
-
-Nevertheless, publication completion remains a separate validation stage to support future asynchronous publication.
+MVP publication is synchronous, so Tester must inspect the publication result before declaring publication complete.
+Tester disables Generator publication after the publication request finishes, preventing new writes to Kafka.
+Future asynchronous publication may require a separate completion query.
 
 **Stage 3 — Ingestor Completion**
 
-Use Ingestor's state API to wait until the expected number of unique events has been successfully stored.
-
-The primary comparison uses:
+While consumption is enabled, use `GET /api/v1/state` to wait until:
 
 ```text
 uniqueEventCount == expectedEventCount
 ```
 
-Tester must also check whether Ingestor entered `FAILED`.
+Tester must fail this stage if Ingestor enters `FAILED`, becomes invalid, reports a failed event, or exceeds the expected unique count.
 
-**Stage 4 — MinIO Completion**
+The expected unique count alone does not prove that the final event's offset was committed.
+After the expected count is reached, Tester disables consumption and polls the state separately.
 
-Use InfraGate to inspect MinIO until the expected number of persisted events is present.
+Before continuing, Tester must confirm from one state response:
 
-Tester must not access MinIO directly.
+- `state == STOPPED`
+- `consumerEnabled == false`
+- `valid == true`
+- `hasCurrentEvent == false`
+- `currentEventId == null`
+- `uniqueEventCount == expectedEventCount`
+- `failedEventCount == 0`
 
-**Stage 5 — Unexpected Data**
+Tester also records the consumed and stored event counts for validation and diagnostics.
 
-Verify that MinIO contains no unexpected event objects for the test dataset.
+A processing failure during completion or a polling timeout fails the test.
+A successful disable response is not proof of successful processing.
 
-The comparison must detect missing and extra event identifiers, not merely equal counts.
+**Stage 4 — Infrastructure Preparation**
+
+Generator publication and Ingestor processing must both remain stopped before any InfraGate preparation begins.
+
+Prepare Kafka and MinIO in separate asynchronous preparation operations.
+Each accepted prepare call returns HTTP `202 Accepted` with no response body.
+Tester polls the corresponding preparation status until `READY`, `FAILED`, or timeout.
+
+Only one Kafka or MinIO preparation may run at a time in MVP.
+Tester prepares Kafka first, then MinIO after Kafka preparation reaches `READY`.
+
+A preparation failure, timeout, or detected change to the prepared data fails the test.
+Tester must preserve stable Kafka and MinIO data until all validation is complete.
+
+**Stage 5 — Counts and Event Identifiers**
+
+Retrieve all event identifier pages from Generator, Ingestor, Kafka, and MinIO.
+
+Compare the expected event count with the Ingestor unique count and the Kafka and MinIO summary counts.
+The first clean test expects one Kafka record and one MinIO object for each original event.
+
+Compare the complete identifier collections to detect missing, unexpected, and duplicate Kafka records.
+Equal counts alone do not demonstrate equality of event identifiers.
+
+The MinIO validation scope is the selected dataset, not the whole bucket.
+The Kafka validation scope is the configured topic, which contains only the test dataset in MVP.
+
+Duplicate Kafka deliveries remain supported by Ingestor and are not processing failures solely because of duplication.
+An unexpected duplicate Kafka record fails the first clean test and is reported separately from ingestion errors.
+Redelivery of the same Kafka record is not, by itself, a duplicate Kafka record.
 
 **Stage 6 — Event Comparison**
 
-Validate the original event data against persisted data.
+Obtain all matching event details from Kafka and MinIO using the InfraGate detail APIs with standard pagination.
+For each expected event, validate the event and dataset UUIDs against Generator.
 
-The comparison is performed in two phases:
-
-1. Compare event identifiers across Generator, Ingestor, and MinIO.
-2. Compare complete original event content between Generator and MinIO.
+Compare the complete original Generator event with the original payload returned by both InfraGate adapters.
+The InfraGate `payload` field contains the original event; adapter-specific technical metadata is separate.
 
 Ingestor is not used to retrieve complete original event content.
+Any missing event, unexpected event, payload mismatch, or unexplained count mismatch fails validation.
 
 ### 11.6 Asynchronous Validation
 
@@ -1702,70 +1885,143 @@ The mechanism must:
 - Stop early when a fatal operational failure is detected.
 - Report useful diagnostics on timeout or failure.
 
+Tester applies this mechanism when waiting for:
+
+- Ingestor to reach the expected unique event count.
+- An already admitted event to finish after consumer disablement.
+- Kafka and MinIO preparation to reach `READY`.
+
+A temporarily incomplete event count or `BUILDING` preparation is a pending condition, not a failure.
+During successful validation, `FAILED` Ingestor state or `FAILED` preparation must end the wait immediately.
+
+During preparation or failure teardown, a quiescent `FAILED` Ingestor must not be mistaken for a valid `STOPPED` service.
+No new test starts without valid, stopped Ingestor state.
+
 The polling mechanism is shared across Tester validation stages. \
 Configuration values are defined through Tester Spring Boot properties. \
-A temporarily incomplete event count is a pending condition, not an ingestion failure. \
 Unexpected exceptions must not be silently ignored.
+
+The consumer-disable REST call itself does not use Awaitility or wait for active processing to finish.
+The timeout belongs to Tester's independent completion check, not to the disable API.
 
 ### 11.7 Event Comparison
 
-Tester uses three independent sources:
+Tester uses four independent sources:
 
 | Source | Data |
 |---|---|
 | Generator | Original expected event identifiers and payloads |
-| Ingestor | Successfully stored event identifiers |
-| MinIO through InfraGate | Persisted identifiers and complete stored envelopes |
+| Ingestor | Successfully stored event identifiers and ingestion statistics |
+| Kafka through InfraGate | Published event identifiers, original payloads, and Kafka metadata |
+| MinIO through InfraGate | Persisted event identifiers, original payloads, and MinIO metadata |
 
-Identifier comparison must verify exact equality of the expected sets. \
-Original content comparison must verify that the MinIO envelope's `event` object matches Generator's original event JSON. \
-The comparison ignores Ingestor-generated metadata when validating original event content.
+Tester retrieves complete paginated collections using the standard `index` and `size` request parameters.
+Use `totalCount` for the total number of matches and `responseCount` for the current page length.
+All pages must belong to stable data.
+
+For the initial scenario, Tester compares the expected identifier set against the Ingestor and MinIO identifier sets.
+Kafka summary results preserve duplicates, so Tester also compares the Kafka identifier multiplicities and total record count.
+
+Ingestor exposes stored identifier pairs.
+Each pair must contain the expected event UUID and the selected dataset UUID.
+InfraGate summaries expose event UUIDs, and detail responses expose both event and dataset UUIDs.
+Tester validates the dataset using scenario scope and detail responses.
+
+Original content comparison uses the complete Generator event and the normalized InfraGate `payload` field:
+
+```text
+Generator original event == Kafka.payload == MinIO.payload
+```
+
+Compare JSON values without requiring an identical whitespace or property order.
+The MinIO adapter obtains the original payload from the Ingestor storage envelope's `event` object.
+The comparison excludes adapter-specific technical metadata from original-payload equality.
 
 ### 11.8 Test Completion
 
-After successful validation:
+After successful validation, Tester confirms that:
 
-1. Tester disables Ingestor consumption.
-2. Ingestor transitions to `STOPPED`.
-3. Tester reports success.
-4. Test data remains available for inspection.
+1. Generator publication is disabled and no publication remains active.
+2. Ingestor is `STOPPED`, with consumer enablement false, validity true, and no active event.
+3. No InfraGate preparation remains active.
+4. All expected count, identifier, and original-payload checks have passed.
+5. Test data remains available for inspection.
 
-The in-memory data is not automatically reset at test completion. \
+Generator and Ingestor must already be stopped before infrastructure preparation and event comparison.
+Tester performs final teardown checks before reporting success.
+A failure or timeout during teardown prevents a successful test result.
+
+The in-memory test data, Kafka records, and MinIO objects are not automatically cleared at test completion. \
 The next test performs cleanup during its preparation phase.
 
 ### 11.9 Failed Tests
 
-When a test fails:
+When a test fails, Tester records the failed stage and performs best-effort teardown:
 
-- Tester reports the failed validation stage.
-- Available Kafka data is preserved.
-- MinIO objects are preserved.
-- Ingestor counters, event identifiers, and logs are preserved.
-- No automatic cleanup is performed.
+1. Disable Generator publication, preventing new publications and ending any active publication according to its API.
+2. Disable Ingestor consumption without interrupting the current event.
+3. Poll Ingestor until no event is active, or until the configured timeout expires.
+4. Record the final available settings, operational state, counters, and error diagnostics.
+5. Record any teardown or preparation failure and report the failed test.
+
+A stopped or failed Ingestor may have completed its final event after the disable response.
+A timeout or unsuccessful disable means Tester cannot guarantee that data is stable.
+Tester must not begin cleanup or another test until the problem is resolved.
+
+An active InfraGate preparation must finish before any subsequent cleanup or preparation starts.
+Tester must not initiate further validation or cleanup after a fatal failure.
+
+Preserve available evidence:
+
+- Kafka records.
+- MinIO objects.
+- Ingestor counters, event identifiers, and logs.
+- Generator publication results and relevant InfraGate preparation results.
 
 A developer or QA engineer must investigate the failure before another test begins. \
-If Ingestor remains in `FAILED`, manual recovery and explicit validity certification are required.
+If Ingestor remains in `FAILED`, manual recovery and explicit validity certification are required. \
+No automatic cleanup or validity restoration is performed during failed-test teardown.
 
 ### 11.10 InfraGate Contracts
 
-InfraGate provides the infrastructure operations needed by Tester.
+InfraGate provides test-only infrastructure operations.
+The Kafka and MinIO adapter documents own the exact infrastructure API contracts.
 
-The currently planned cleanup endpoints include:
+For the initial test, Tester uses the following base paths:
 
-```text
-POST /api/v1/kafka/topic/{topicName}
-POST /api/v1/minio/events
-```
+| Adapter | Base path |
+|---|---|
+| Kafka | `/infragate/api/v1/kafka` |
+| MinIO | `/infragate/api/v1/minio` |
 
-InfraGate also needs read-only operations allowing Tester to:
+Paths in the table below are relative to the corresponding base path.
 
-- Verify Kafka cleanup.
-- Verify MinIO cleanup.
-- Count persisted MinIO events.
-- List persisted event identifiers.
-- Retrieve complete persisted event envelopes.
+| Adapter | Method | Path | Purpose |
+|---|---|---|---|
+| Kafka | POST | `/topics/{topic}/reset` | Delete readable topic records and invalidate its index |
+| Kafka | GET | `/topics/{topic}/empty` | Verify that the topic is empty |
+| Kafka | POST | `/topics/{topic}/prepare` | Start asynchronous preparation |
+| Kafka | GET | `/topics/{topic}/status` | Read preparation status |
+| Kafka | GET | `/topics/{topic}/events/summary/all` | Page event UUIDs |
+| Kafka | GET | `/topics/{topic}/events/details/eventid/{eventId}` | Page matching event details by UUID |
+| MinIO | DELETE | `/buckets/{bucket}/datasets/{datasetId}` | Delete the selected dataset and verify emptiness |
+| MinIO | POST | `/buckets/{bucket}/datasets/{datasetId}/prepare` | Start asynchronous preparation |
+| MinIO | GET | `/buckets/{bucket}/datasets/{datasetId}/status` | Read preparation status |
+| MinIO | GET | `/buckets/{bucket}/datasets/{datasetId}/events/summary/all` | Page event UUIDs |
+| MinIO | GET | `/buckets/{bucket}/datasets/{datasetId}/events/details/eventid/{eventId}` | Page matching event details by UUID |
 
-The exact read-only endpoint paths and response DTOs belong to InfraGate's design. \
+The summary and detail endpoints require prepared data in `READY` status.
+Tester uses standard pagination for both endpoint types.
+A prepare request returns HTTP `202 Accepted` and does not wait for preparation to complete.
+Only one preparation may execute at a time across both adapters.
+
+Tester guarantees stable data before preparation and throughout event retrieval.
+InfraGate detects data changes that it can observe; its preparation status is not a substitute for this guarantee.
+
+The InfraGate README and adapter documents define all response DTOs and infrastructure-specific details:
+[InfraGate README](https://github.com/orbartal/commerce-etlav-infra-gateway/blob/main/README.md).
+
+The Tester README owns the complete first-test workflow.
 Ingestor must not depend on InfraGate for normal event processing.
 
 ---
@@ -1825,8 +2081,9 @@ On startup, Ingestor:
 3. Initializes its REST API and application components.
 4. Initializes the Kafka consumer without enabling consumption.
 5. Initializes in-memory counters and event registry.
-6. Sets validity to valid.
-7. Exposes operational state `STOPPED`.
+6. Initializes consumer enablement to false and validity to true.
+7. Initializes `hasCurrentEvent` to false and `currentEventId` to null.
+8. Exposes the derived operational state `STOPPED`.
 
 The application does not automatically consume Kafka events after startup.
 
@@ -1840,9 +2097,13 @@ A restart clears:
 - Event counters.
 - Last-event timestamps.
 - Transient error details.
+- Previous runtime settings.
+- Previous current-event information.
 
 Persisted MinIO objects, Kafka records, and committed Kafka offsets are preserved across Ingestor restarts. \
-After successful initialization, Ingestor starts in `STOPPED` with validity set to valid. \
+After successful initialization, consumer enablement is false and validity is true. \
+`hasCurrentEvent` is false and `currentEventId` is null. \
+The derived operational state is `STOPPED`. \
 Restarting Ingestor is not an automatic recovery mechanism. \
 A restart during a test invalidates that test execution. \
 A developer/QA engineer must investigate any previous failure before another test begins. \
@@ -1859,19 +2120,33 @@ Implementation should include tests for:
 - Kafka offset commit ordering.
 - Duplicate event handling.
 - Event counter correctness.
-- Valid and invalid state transitions.
-- Consumer enablement and disablement.
-- Graceful consumer disablement during active event processing.
-- Prevention of new event processing during disablement.
-- Consumer disablement timeout and failure handling.
-- Rejection of concurrent disable requests.
-- Data reset preconditions.
+- All five valid operational state combinations and invalid state transitions.
+- Consumer enablement and disablement, including RUNNING while enabled and idle.
+- Current-event tracking before and after identifier validation.
+- Null current-event identifier during malformed-event processing.
+- Immediate successful disablement while an event remains active.
+- Prevention of new event admission after disablement.
+- Completion and offset commit of the active event after disablement.
+- Idempotent repeated and concurrent disable requests.
+- Successful completion of the active event leading to STOPPED when disabled.
+- Failed completion of the active event leading to FAILED and cleared current-event information.
+- Consistent state snapshots during concurrent event processing and settings changes.
+- Rejection of re-enablement, reset, and manual validity changes while an event remains active.
+- Data reset preconditions and preservation of settings and external infrastructure data.
 - Manual validity certification.
 - REST error responses.
 - Fail-fast processing behavior.
-- Ingestor startup in `STOPPED`.
+- Ingestor startup and restart in `STOPPED` with disabled consumption and no active event.
 
 The end-to-end Tester workflow provides integration validation across Generator, Kafka, Ingestor, MinIO, and InfraGate.
+
+Tester integration tests should also verify:
+
+- Cleanup and infrastructure preparation wait for Ingestor to finish its active event.
+- A successful disable response does not imply completion of processing.
+- Polling timeouts and processing failures fail the test without triggering unsafe cleanup.
+- Kafka and MinIO preparations are executed sequentially after publication and ingestion stop.
+- Successful and failed test teardown preserve test data and diagnostics.
 
 ---
 
