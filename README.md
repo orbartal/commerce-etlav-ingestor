@@ -465,12 +465,6 @@ The identifier remains available while the event is being processed.
 If the event identifier cannot be extracted or is invalid, `currentEventId` remains null.
 The event is still active until failure handling completes.
 
-Once Ingestor validates the event's `eventId` UUID, it records it as `currentEventId`.
-The identifier remains available while the event is being processed.
-
-If the event identifier cannot be extracted or is invalid, `currentEventId` remains null.
-The event is still active until failure handling completes.
-
 Invalid technical identifiers cause processing failure.
 
 Ingestor does not validate commerce business rules.
@@ -957,8 +951,6 @@ Future versions may expose additional settings, including settings specific to i
 POST /api/v1/data/reset
 ```
 
-Precondition:
-
 Preconditions:
 
 - Consumer enablement is false.
@@ -1028,8 +1020,6 @@ Request body:
 | Field | Type | Required | Description |
 |---|---|---|---|
 | `valid` | Boolean | Yes | Requested validity certification |
-
-Precondition:
 
 Preconditions:
 
