@@ -1658,7 +1658,11 @@ sequenceDiagram
     T->>P: GET /api/v1/scenarios/{scenarioId}
     P-->>T: Scenario details and datasetId
     T->>P: GET /api/v1/scenarios/{scenarioId}/events (paged)
-    P-->>T: Expected events
+    P-->>T: Expected event identifiers
+    loop Each expected event
+        T->>P: GET /api/v1/scenarios/{scenarioId}/events/{eventId}
+        P-->>T: Original event payload
+    end
 
     T->>P: POST /api/v1/settings/publisher/enable (enable=false)
     P-->>T: HTTP 200 OK, publication stopped
@@ -1787,7 +1791,8 @@ Tester validates the pipeline in six logical stages.
 **Stage 1 — Expected Events**
 
 Obtain the selected scenario from Generator before execution, including its fixed dataset UUID and expected event count.
-Retrieve expected event identifiers and original payloads using the Generator event-list API with standard pagination.
+Retrieve expected event identifiers using the Generator event-list API with standard pagination.
+Retrieve each original event using `GET /api/v1/scenarios/{scenarioId}/events/{eventId}`.
 
 **Stage 2 — Publication Completion**
 
