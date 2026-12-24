@@ -228,7 +228,8 @@ Ingestor contains the following logical components:
 | Kafka Consumer | Receives Kafka messages and manages offsets |
 | Event Processor | Validates technical identifiers and coordinates persistence |
 | Event Storage | Persists event envelopes in MinIO |
-| Operational State | Maintains consumer enablement and validity |
+| Runtime Settings | Maintains consumer enablement and validity in memory |
+| Operational State | Tracks the current event and derives the operational state |
 | Event Registry | Tracks successfully stored event identifiers in memory |
 | Statistics | Maintains in-memory event counters since the last data reset or application startup |
 | REST Controller | Exposes settings, state, control, and inspection APIs |
@@ -292,7 +293,8 @@ Contains original events and ingestion metadata.
 **Transient operational data**
 
 Stored in Ingestor memory.  \
-Contains event identifiers, counters, timestamps, and operational state.  \
+Contains runtime settings, current-event information, event identifiers, counters, timestamps, and error details.  \
+Operational state is derived from runtime settings and current-event information.  \
 Ingestor does not use an additional database in MVP.
 
 ---
@@ -414,15 +416,24 @@ The normal flow is:
 
 The event-processing workflow is synchronous.
 
-The next event must not be processed before the current event finishes successfully.
+The next event must not start processing before the current event completes successfully.
 
-Before starting each event, Ingestor must check the consumer enablement setting.
+Before admitting an event into processing, Ingestor must check consumer enablement and validity.
 
-- If enabled, Ingestor may start processing the next event.
-- If disabled, Ingestor must not start processing another event.
+- If enabled and valid, Ingestor may start processing the next event.
+- If disabled or invalid, Ingestor must not start processing another event.
 - An event already being processed must continue until completion or failure.
 
-Checking the setting and starting event processing must be synchronized with runtime setting changes.
+Admission must atomically check the settings and set `hasCurrentEvent` to true.
+Initially, `currentEventId` is null.
+Once the event identifier is validated, Ingestor sets `currentEventId` to the event UUID.
+
+The event remains active until all processing steps, including offset commit and statistics updates, have completed.
+On success, Ingestor clears `currentEventId` and sets `hasCurrentEvent` to false in one operation.
+On failure, Ingestor follows the processing failure workflow in Section 6.11.
+
+Event admission, completion, and runtime setting changes must be synchronized.
+The synchronization must not block a disable request for the duration of event processing.
 
 Kafka offsets must not be committed for unprocessed events.
 
@@ -447,6 +458,18 @@ Ingestor validates:
 - The event contains a valid `eventId` UUID.
 - The event contains a valid `datasetId` UUID.
 - The Kafka message key matches the event's `datasetId`.
+
+Once Ingestor validates the event's `eventId` UUID, it records it as `currentEventId`.
+The identifier remains available while the event is being processed.
+
+If the event identifier cannot be extracted or is invalid, `currentEventId` remains null.
+The event is still active until failure handling completes.
+
+Once Ingestor validates the event's `eventId` UUID, it records it as `currentEventId`.
+The identifier remains available while the event is being processed.
+
+If the event identifier cannot be extracted or is invalid, `currentEventId` remains null.
+The event is still active until failure handling completes.
 
 Invalid technical identifiers cause processing failure.
 
@@ -598,9 +621,10 @@ Any unexpected failure during validation, persistence, or offset commit causes I
 1. Record the failure.
 2. Update failure statistics.
 3. Log diagnostic information.
-4. Disable Kafka consumption.
-5. Mark operational validity as invalid.
-6. Enter `FAILED`.
+4. Set the consumer enablement setting to false.
+5. Set the validity setting to false.
+6. Clear `currentEventId` and set `hasCurrentEvent` to false.
+7. Expose the derived operational state `FAILED`.
 
 No automatic retry, dead-letter queue, or recovery mechanism is required in MVP.
 
