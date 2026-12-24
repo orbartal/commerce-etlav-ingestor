@@ -608,12 +608,13 @@ No automatic retry, dead-letter queue, or recovery mechanism is required in MVP.
 
 ## 7. State Management
 
-Ingestor has an explicit operational state model.
+Ingestor distinguishes between static configuration, runtime settings, and operational state.
 
-Its lifecycle state is derived from two binary properties:
+Its lifecycle state is derived from three properties:
 
-1. Consumer enablement.
-2. Operational validity.
+1. Consumer enablement setting.
+2. Validity setting.
+3. Whether an event is currently being processed.
 
 Event collection emptiness is an independent property.
 
@@ -621,31 +622,50 @@ Event collection emptiness is an independent property.
 
 | Property | Values | Meaning |
 |---|---|---|
-| Consumer | Enabled / Disabled | Whether Kafka consumption is enabled |
+| Consumer enablement | Enabled / Disabled | Runtime setting that permits new event processing |
+| Validity | Valid / Invalid | Runtime setting that certifies Ingestor for use |
+| `hasCurrentEvent` | true / false | Whether an event is currently being processed |
+| `currentEventId` | UUID / null | Validated identifier of the current event, if available |
 | Events | Empty / Non-empty | Whether the in-memory successful-event registry contains entries |
-| Validity | Valid / Invalid | Whether Ingestor is operationally certified for use |
+
+Runtime settings can be modified using REST APIs.
+Operational state cannot be modified directly through REST APIs.
+
+When `hasCurrentEvent` is false, `currentEventId` must be null.
+When `hasCurrentEvent` is true, the identifier may be null until a valid UUID is available.
 
 ### 7.2 Operational States
 
-| State | Consumer | Events | Validity |
+| State | Consumer Enablement | Has Current Event | Validity |
 |---|---|---|---|
-| `STOPPED` | Disabled | Empty / Non-empty | Valid |
-| `RUNNING` | Enabled | Empty / Non-empty | Valid |
-| `FAILED` | Disabled | Empty / Non-empty | Invalid |
+| `STOPPED` | Disabled | false | Valid |
+| `RUNNING` | Enabled | false | Valid |
+| `RUNNING` | Enabled | true | Valid |
+| `RUNNING` | Disabled | true | Valid |
+| `FAILED` | Disabled | false | Invalid |
 
-The fourth possible combination, Enabled + Invalid, is prohibited.
+Only these five combinations are valid.
 
-Events do not determine the operational state.
+An invalid Ingestor must have consumption disabled and no active event after failure handling completes.
+When valid, Ingestor is `RUNNING` if consumption is enabled or an event is active.
+Otherwise, it is `STOPPED`.
+
+The operational state is derived from these properties and is not an independently mutable flag.
+All properties must be read as one consistent snapshot.
+
+Event collection emptiness does not determine the operational state.
 
 ### 7.3 Initial State
 
 After successful application initialization:
 
-- Consumer is disabled.
-- Validity is valid.
+- Consumer enablement is false.
+- Validity is true.
+- `hasCurrentEvent` is false.
+- `currentEventId` is null.
 - Event registry is empty.
 - Counters are initialized.
-- Operational state is `STOPPED`.
+- Derived operational state is `STOPPED`.
 
 Ingestor must not automatically start consuming Kafka events. \
 Consumption begins only after an explicit REST API request.
@@ -669,25 +689,22 @@ When a disable request is accepted:
 2. Prevent new events from entering processing.
 3. Return HTTP `200 OK` without waiting for the current event to complete.
 
-An event already being processed continues independently of the REST request.
-
-If the current event completes successfully, Ingestor transitions to `STOPPED`.
-
-If there is no current event, a valid Ingestor transitions directly to `STOPPED`.
-
-If the current event fails, Ingestor follows the normal processing failure workflow and transitions to `FAILED`.
-
-A successful disable request guarantees that no new event starts processing until consumption is enabled again.
-
-It does not guarantee that the current event has completed.
+An event already being processed continues independently of the REST request. \
+While that event is active, `hasCurrentEvent` remains true and the operational state remains `RUNNING`. \
+If the current event completes successfully while consumption is disabled, Ingestor becomes `STOPPED`. \
+If there is no current event, a valid Ingestor becomes `STOPPED` immediately. \
+If the current event fails, Ingestor follows the normal processing failure workflow and becomes `FAILED`. \
+A successful disable request guarantees that no new event starts processing until consumption is enabled again. \
+It does not guarantee that the current event has completed. \
+The caller can query `GET /api/v1/state` to determine whether an event remains active.
 
 ### 7.5 Invalid Operations
 
 | Current State | Operation | Reason |
 |---|---|---|
-| `RUNNING` | Enable consumer | Already enabled |
-| `RUNNING` | Reset data | Consumer must be stopped |
-| `RUNNING` | Set validity invalid through API | Consumer must be disabled first |
+| `RUNNING` | Enable consumer | Consumer is already enabled, or a current event is still active |
+| `RUNNING` | Reset data | Consumer must be disabled and no event may be active |
+| `RUNNING` | Modify validity through API | Consumer must be disabled and no event may be active |
 | `FAILED` | Enable consumer | Invalid state cannot consume |
 | `FAILED` | Reset data | Invalid state must be manually certified first |
 
@@ -696,7 +713,7 @@ Repeated disable requests return HTTP `200 OK` without modifying the current eve
 Disabling an already disabled consumer is a valid operation.
 
 Invalid operations must raise dedicated application exceptions. \
-Rejected operations must not modify the operational state.
+Rejected operations must not modify settings, current-event information, or operational state.
 
 ### 7.6 Validity Certificate
 
@@ -708,7 +725,7 @@ Validity follows these rules:
 
 - Successful application initialization sets validity to valid.
 - Processing failures automatically set validity to invalid.
-- Manual certification may change validity while consumption is disabled.
+- Manual certification may change validity only while consumption is disabled and no event is active.
 - Invalid validity must not be automatically restored during the current process lifetime.
 - Validity is not preserved across application restarts.
 
