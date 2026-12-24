@@ -760,7 +760,7 @@ Answers whether the Spring Boot application is running and healthy.
 GET /api/v1/state
 ```
 
-Answers whether Ingestor is operationally valid, whether its consumer is enabled, and what events it has processed. \
+Returns the derived operational state, current-event information, counters, and relevant runtime context. \
 An application may be healthy while Ingestor is operationally `FAILED`. \
 These are different conditions, not contradictory results. \
 Both APIs should be used by Tester.
@@ -830,14 +830,19 @@ The Kafka topic is defined in the application configuration.
 
 Preconditions:
 
-- Current state is `STOPPED`.
-- Validity is valid.
+- Consumer enablement is false.
+- Validity is true.
+- `hasCurrentEvent` is false.
 - Consumer initialization is complete.
+- Derived operational state is `STOPPED`.
+
+Precondition checks and the enablement update must be synchronized with other control operations.
 
 Result:
 
-- Kafka consumption starts.
-- State becomes `RUNNING`.
+- Consumer enablement is set to true.
+- Ingestor may start processing Kafka events.
+- Derived operational state becomes `RUNNING`.
 
 **Disable (`false`)**
 
@@ -862,7 +867,13 @@ A processing failure occurring after disablement is handled independently of the
 
 The caller must not assume that the current event has completed after a successful disable response.
 
-The caller should query the operational state to determine whether event processing has completed.
+The caller should query `GET /api/v1/state` to determine whether event processing has completed.
+When `hasCurrentEvent` is false, there is no active event.
+
+A valid Ingestor with consumption disabled and no active event is `STOPPED`.
+If the event failed, the operational state is `FAILED`.
+
+Tester must distinguish successful completion from processing failure.
 
 
 **Read Settings**
@@ -902,7 +913,14 @@ POST /api/v1/data/reset
 
 Precondition:
 
-- Current state must be `STOPPED`.
+Preconditions:
+
+- Consumer enablement is false.
+- Validity is true.
+- `hasCurrentEvent` is false.
+- Derived operational state is `STOPPED`.
+
+Precondition checks and the data reset must be synchronized with runtime setting changes and event admission.
 
 The operation clears:
 
@@ -924,7 +942,8 @@ The operation does not:
 
 After a successful reset, Ingestor remains `STOPPED`.
 
-A reset request from `RUNNING` or `FAILED` must throw a dedicated exception and leave the state unchanged.
+A reset request from `RUNNING` or `FAILED` must return HTTP `409 Conflict` through a dedicated exception.
+A rejected reset must not modify settings, operational data, or operational state.
 
 **Read**
 
@@ -966,13 +985,19 @@ Request body:
 
 Precondition:
 
-- Kafka consumer must be disabled.
+Preconditions:
+
+- Consumer enablement is false.
+- `hasCurrentEvent` is false.
+
+Precondition checks and the validity update must be synchronized with runtime setting changes and event admission.
+A request that conflicts with these preconditions must return HTTP `409 Conflict`.
 
 **Set invalid (`false`)**
 
 - Allowed from `STOPPED`.
 - Changes validity to invalid.
-- State becomes `FAILED`.
+- Derived operational state becomes `FAILED`.
 
 This supports manual invalidation when a developer discovers a problem through logs, event data, or investigation.
 
@@ -980,7 +1005,7 @@ This supports manual invalidation when a developer discovers a problem through l
 
 - Allowed from `FAILED`.
 - Changes validity to valid.
-- State becomes `STOPPED`.
+- Derived operational state becomes `STOPPED`.
 
 This is a manual developer/QA certification. \
 It does not perform recovery or validation automatically.
@@ -1012,16 +1037,18 @@ Example response:
 {
   "requestId": "b5a62c2e-718e-49fa-88b4-faf8e2ab85f3",
   "state": "RUNNING",
-  "consumerEnabled": true,
+  "consumerEnabled": false,
   "valid": true,
+  "hasCurrentEvent": true,
+  "currentEventId": "9fda4bd2-f2d3-48d2-84cb-509b77d4d74c",
   "consumerGroup": "commerce-etlav-ingestor",
   "kafkaTopic": "stores.commerce.events",
   "minioBucket": "stores.commerce.events",
-  "consumedEventCount": 100,
+  "consumedEventCount": 101,
   "storedEventCount": 100,
   "uniqueEventCount": 100,
   "failedEventCount": 0,
-  "lastConsumedAt": "2026-10-19T14:00:00Z",
+  "lastConsumedAt": "2026-10-19T14:00:02Z",
   "lastStoredAt": "2026-10-19T14:00:01Z",
   "lastError": null
 }
@@ -1033,11 +1060,13 @@ Example response:
 |---|---|
 | `requestId` | Unique REST request UUID |
 | `state` | Derived operational state: `STOPPED`, `RUNNING`, or `FAILED` |
-| `consumerEnabled` | Whether Kafka consumption is enabled |
-| `valid` | Current validity certification |
-| `consumerGroup` | Configured Kafka consumer group |
-| `kafkaTopic` | Configured Kafka topic |
-| `minioBucket` | Configured MinIO bucket |
+| `consumerEnabled` | Boolean snapshot of the setting that permits new event processing |
+| `valid` | Boolean snapshot of current validity certification |
+| `hasCurrentEvent` | Boolean indicating whether an event is currently being processed |
+| `currentEventId` | Validated UUID of the current event, or null if unavailable or no event is active |
+| `consumerGroup` | Configured Kafka consumer group (read-only context) |
+| `kafkaTopic` | Configured Kafka topic (read-only context) |
+| `minioBucket` | Configured MinIO bucket (read-only context) |
 | `consumedEventCount` | Total Kafka deliveries received |
 | `storedEventCount` | Total successful MinIO writes |
 | `uniqueEventCount` | Distinct successfully stored event identifiers |
@@ -1049,6 +1078,21 @@ Example response:
 Counters are maintained in memory. \
 Duplicate deliveries may increase `consumedEventCount` and `storedEventCount` without increasing `uniqueEventCount`. \
 The event counters and timestamps are reset through the data-reset API.
+
+The response is a consistent read-only snapshot of operational state, current-event information, and statistics.
+All runtime values must represent the same logical observation.
+
+Both current-event fields must be present in every response.
+
+- When no event is active, `hasCurrentEvent` is false and `currentEventId` is null.
+- When an event is active and its UUID is known, `hasCurrentEvent` is true and `currentEventId` contains that UUID.
+- When an event is active but its UUID is not yet available, `hasCurrentEvent` is true and `currentEventId` is null.
+
+The caller must use `hasCurrentEvent`, not the nullability of `currentEventId`, to determine whether an event is active.
+
+The state endpoint cannot modify configuration, settings, or state.
+Use `GET /api/v1/settings` to query runtime settings.
+Use the settings POST endpoints to modify those settings.
 
 ### 8.6 Successfully Stored Events
 
@@ -1133,9 +1177,10 @@ REST errors use the shared exception architecture described in Section 9.
 Examples of rejected requests include:
 
 - Enabling an already enabled consumer.
+- Enabling a disabled consumer while a current event remains active.
 - Enabling consumption while invalid.
 - Resetting data outside `STOPPED`.
-- Modifying validity while consumption is enabled.
+- Modifying validity while consumption is enabled or an event remains active.
 - Starting consumption before initialization completes.
 
 Each distinct failure condition must have a distinct exception type.
@@ -1187,10 +1232,10 @@ The implementation must distinguish at least the following error conditions:
 | Kafka key mismatch | Message key differs from event dataset |
 | MinIO persistence failure | Object write unsuccessful |
 | Kafka offset commit failure | Offset cannot be committed |
-| Consumer already enabled | Enable requested while running |
-| Invalid operational state | Operation prohibited in current state |
+| Consumer already enabled | Enable requested when the consumer enablement setting is true |
+| Invalid operational state | Enable requested while invalid or while a disabled consumer still has an active event |
 | Consumer initialization failure | Consumer cannot be started |
-| Invalid validity transition | Certification change violates state rules |
+| Invalid validity transition | Certification requested while enabled, during active processing, or from a prohibited state |
 | Data reset rejected | Reset requested outside `STOPPED` |
 
 Each distinct failure condition must have its own error type.
@@ -1241,9 +1286,12 @@ When event processing fails:
 2. Increment the failed-event counter.
 3. Preserve relevant event and infrastructure identifiers.
 4. Emit an ERROR log.
-5. Disable Kafka consumption.
-6. Mark validity invalid.
-7. Expose `FAILED` through the operational state API.
+5. Set consumer enablement to false.
+6. Set validity to false.
+7. Clear `currentEventId` and set `hasCurrentEvent` to false.
+8. Expose the derived `FAILED` state through the operational state API.
+
+Steps 5–7 form one synchronized update, as defined in Section 6.11.
 
 A processing failure must not automatically restore Ingestor to a valid state. \
 If MinIO persistence succeeds but Kafka offset commit fails, the MinIO object remains stored. \
@@ -1333,14 +1381,22 @@ The validity API is an acknowledgment of recovery, not the recovery operation it
 
 ## 10. Ingestor Configuration
 
-Ingestor distinguishes between configuration and settings:
+Ingestor distinguishes between configuration, settings, and state:
 
-- Configuration defines static application properties loaded at startup.
-- Settings define mutable operational properties controlled through REST APIs.
+- **Configuration:** Static application properties loaded at startup.
+- **Settings:** Mutable runtime properties maintained in memory and controlled through REST APIs.
+- **State:** Read-only operational information derived from settings and actual processing.
 
 Configuration uses Spring Boot properties and environment variables. \
-Runtime settings are maintained in memory. \
-Configuration values must not be hard-coded in Java.
+Configuration values must not be hard-coded in Java. \
+Runtime settings include consumer enablement and validity. \
+A processing failure automatically disables consumption and sets validity to false. \
+Operational state includes the derived lifecycle state, current-event information, statistics, and error details. \
+REST APIs may modify settings but cannot directly modify configuration or operational state. \
+The data-reset API clears transient test data when its preconditions are satisfied. \
+
+Use `GET /api/v1/settings` to read settings and `GET /api/v1/state` to read operational state. \
+MVP does not expose a separate configuration API.
 
 ### 10.1 Kafka Configuration
 
@@ -1832,8 +1888,9 @@ On startup, Ingestor:
 3. Initializes its REST API and application components.
 4. Initializes the Kafka consumer without enabling consumption.
 5. Initializes in-memory counters and event registry.
-6. Sets validity to valid.
-7. Exposes operational state `STOPPED`.
+6. Initializes consumer enablement to false and validity to true.
+7. Initializes `hasCurrentEvent` to false and `currentEventId` to null.
+8. Exposes the derived operational state `STOPPED`.
 
 The application does not automatically consume Kafka events after startup.
 
@@ -1847,9 +1904,13 @@ A restart clears:
 - Event counters.
 - Last-event timestamps.
 - Transient error details.
+- Previous runtime settings.
+- Previous current-event information.
 
 Persisted MinIO objects, Kafka records, and committed Kafka offsets are preserved across Ingestor restarts. \
-After successful initialization, Ingestor starts in `STOPPED` with validity set to valid. \
+After successful initialization, consumer enablement is false and validity is true. \
+`hasCurrentEvent` is false and `currentEventId` is null. \
+The derived operational state is `STOPPED`. \
 Restarting Ingestor is not an automatic recovery mechanism. \
 A restart during a test invalidates that test execution. \
 A developer/QA engineer must investigate any previous failure before another test begins. \
