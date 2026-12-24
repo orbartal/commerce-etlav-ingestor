@@ -626,6 +626,11 @@ Any unexpected failure during validation, persistence, or offset commit causes I
 6. Clear `currentEventId` and set `hasCurrentEvent` to false.
 7. Expose the derived operational state `FAILED`.
 
+Steps 4–6 form one synchronized failure-state update.
+
+No new event may start after a processing failure.
+Failure details, including available event identifiers, must be preserved before clearing current-event information.
+
 No automatic retry, dead-letter queue, or recovery mechanism is required in MVP.
 
 ---
@@ -1094,6 +1099,9 @@ Example response:
   "lastError": null
 }
 ```
+
+This example shows an event still being processed after a successful consumer-disable request.
+No new event can start while consumer enablement is false.
 
 ### State Fields
 
